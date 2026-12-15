@@ -51,6 +51,18 @@ _GOLIVE_LOGIN_URL = "https://www.golive-asia.com/login"
 _TTM_WAIT_BASE = "wait.thaiticketmajor.com"
 _TTM_GATEKEEPER_BASE = "gatekeeper.thaiticketmajor.com"
 
+# Stage 2: bad credentials do not fix themselves, and the main loop re-enters
+# the login handler on every pass while the URL stays on /login. Without a cap
+# that becomes an endless stream of failed logins that can lock the account.
+# After the cap, login is handed to the user.
+CONST_GOLIVEASIA_LOGIN_MAX_ATTEMPTS = 3
+CONST_GOLIVEASIA_LOGIN_RETRY_COOLDOWN = 15
+
+# Stage 10: the attendee page is re-entered every loop pass until it navigates
+# away. Click Proceed once per page, retrying only if the page stays put.
+CONST_GOLIVEASIA_ENROLL_MAX_CLICKS = 3
+CONST_GOLIVEASIA_ENROLL_RETRY_COOLDOWN = 5
+
 _state = {}
 
 
@@ -610,10 +622,30 @@ async def _goliveasia_login(tab, config_dict):
     debug = util.create_debug_logger(config_dict)
 
     golive_account = config_dict.get("accounts", {}).get("goliveasia_account", "").strip()
-    golive_password = config_dict.get("accounts", {}).get("goliveasia_password", "").strip()
+    # Do not strip the password: leading/trailing spaces may be part of it.
+    golive_password = config_dict.get("accounts", {}).get("goliveasia_password", "")
 
     if len(golive_account) < 3 or len(golive_password) == 0:
         debug.log("[GOLIVEASIA LOGIN] No credentials configured")
+        return False
+
+    if _state.get("login_handed_to_user", False):
+        return False
+
+    attempts = _state.get("login_attempts", 0)
+    if attempts >= CONST_GOLIVEASIA_LOGIN_MAX_ATTEMPTS:
+        _state["login_handed_to_user"] = True
+        _notify_goliveasia_attention_once(
+            config_dict,
+            "login_attempts_exhausted",
+            f"[GOLIVEASIA LOGIN] Login did not succeed after {attempts} attempts. "
+            "Check the Go Live Asia account and password in settings, then log in manually.",
+            debug,
+        )
+        return False
+
+    last_attempt_at = _state.get("login_last_attempt_at", 0)
+    if attempts > 0 and time.time() - last_attempt_at < CONST_GOLIVEASIA_LOGIN_RETRY_COOLDOWN:
         return False
 
     debug.log(f"[GOLIVEASIA LOGIN] Attempting login with: {golive_account[:3]}***")
@@ -637,11 +669,11 @@ async def _goliveasia_login(tab, config_dict):
                 if (!emailInput || !passwordInput) return 'inputs_not_found';
 
                 // Fill email via Vue-compatible method
-                emailInput.value = "{golive_account}";
+                emailInput.value = {json.dumps(golive_account)};
                 emailInput.dispatchEvent(new Event('input', {{ bubbles: true }}));
 
                 // Fill password
-                passwordInput.value = "{golive_password}";
+                passwordInput.value = {json.dumps(golive_password)};
                 passwordInput.dispatchEvent(new Event('input', {{ bubbles: true }}));
 
                 return 'ok';
@@ -670,12 +702,18 @@ async def _goliveasia_login(tab, config_dict):
         ''')
 
         if clicked:
-            debug.log("[GOLIVEASIA LOGIN] Login button clicked, waiting for redirect...")
+            _state["login_attempts"] = attempts + 1
+            _state["login_last_attempt_at"] = time.time()
+            debug.log(
+                f"[GOLIVEASIA LOGIN] Login button clicked (attempt {attempts + 1}/"
+                f"{CONST_GOLIVEASIA_LOGIN_MAX_ATTEMPTS}), waiting for redirect..."
+            )
             for _ in range(20):
                 await asyncio.sleep(0.5)
                 current_url = tab.url if hasattr(tab, 'url') else str(tab.target.url)
                 if '/login' not in current_url:
                     _state["login_completed"] = True
+                    _state["login_attempts"] = 0
                     debug.log(f"[GOLIVEASIA LOGIN] Redirected to: {current_url[:60]}...")
                     target_url = _state.pop("pending_event_url", "") or config_dict.get("homepage", "")
                     if target_url and _is_event_or_sales_url(target_url) and target_url not in current_url:
@@ -1815,6 +1853,25 @@ async def _ttm_enroll(tab, config_dict):
     debug.log("[GOLIVEASIA ENROLL] On attendee details page")
     _notify_order_reached(config_dict)
 
+    current_url = _get_current_url(tab)
+    if _state.get("enroll_click_url") != current_url:
+        _state["enroll_click_url"] = current_url
+        _state["enroll_click_count"] = 0
+        _state["enroll_last_click_at"] = 0
+
+    click_count = _state.get("enroll_click_count", 0)
+    if click_count >= CONST_GOLIVEASIA_ENROLL_MAX_CLICKS:
+        _notify_goliveasia_attention_once(
+            config_dict,
+            "enroll_stuck",
+            "[GOLIVEASIA ENROLL] Still on the attendee details page after clicking Proceed. "
+            "Please check the page and continue manually.",
+            debug,
+        )
+        return False
+    if click_count > 0 and time.time() - _state.get("enroll_last_click_at", 0) < CONST_GOLIVEASIA_ENROLL_RETRY_COOLDOWN:
+        return False
+
     try:
         await asyncio.sleep(random.uniform(0.5, 1.0))
 
@@ -1834,7 +1891,9 @@ async def _ttm_enroll(tab, config_dict):
         ''')
 
         if clicked:
-            debug.log(f"[GOLIVEASIA ENROLL] Clicked: {clicked}")
+            _state["enroll_click_count"] = click_count + 1
+            _state["enroll_last_click_at"] = time.time()
+            debug.log(f"[GOLIVEASIA ENROLL] Clicked: {clicked} ({click_count + 1}/{CONST_GOLIVEASIA_ENROLL_MAX_CLICKS})")
             await asyncio.sleep(random.uniform(1.0, 2.0))
             return True
         else:
