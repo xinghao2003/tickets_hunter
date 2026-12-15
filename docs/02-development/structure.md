@@ -73,6 +73,7 @@
 - **platforms/ibon.py** - iBon + Tour iBon 平台（25 函式）
 - **platforms/kham.py** - KHAM + ticket.com.tw + UDN + 中職售票（UTK RWD）平台（21 函式）
 - **platforms/hkticketing.py** - HKTicketing + GalaxyMacau + Ticketek 平台（30 函式）
+- **platforms/goliveasia.py** - Go Live Asia 平台（ThaiTicketMajor 訂票引擎，18 函式）
 
 ### 🌐 支援平台清單
 
@@ -97,6 +98,7 @@
 - **TicketMaster Singapore** - https://ticketmaster.sg
 - **TicketMaster Philippines** - https://ticketmaster.ph（與新加坡同為拓元引擎；選張數頁未驗證）
 - **Ticketek Australia** - http://premier.ticketek.com.au
+- **Go Live Asia** - https://www.golive-asia.com/（訂票流程在 golive-asia.thaiticketmajor.com）
 
 ---
 
@@ -415,6 +417,31 @@ Fansigo 主流程
 ├── nodriver_fansigo_area_auto_select        # 區域自動選擇
 ├── nodriver_fansigo_assign_ticket_number    # 票數設定
 └── nodriver_fansigo_click_checkout          # 點擊結帳
+```
+
+### 🎪 **Go Live Asia** (platforms/goliveasia.py)
+
+#### 函式清單
+```
+Go Live Asia 主流程（golive-asia.com 活動頁 -> ThaiTicketMajor 訂票引擎）
+├── nodriver_goliveasia_main                     # 主控制器 - URL 路由器
+├── nodriver_goliveasia_login                    # 階段 2：帳號密碼登入（最多 3 次，之後交給使用者）
+├── nodriver_goliveasia_check_login_status       # 階段 2：登入狀態檢查
+├── nodriver_goliveasia_handle_login_popup       # 階段 3：「Sign In to Proceed」彈窗處理
+├── nodriver_goliveasia_event_page               # 階段 3：活動頁點擊 BUY NOW
+├── nodriver_goliveasia_event_page_buy_button    # 階段 3：BUY NOW 下拉選單
+├── nodriver_goliveasia_date_auto_select         # 階段 4：場次選擇
+├── nodriver_goliveasia_get_sections             # 階段 5：讀取可售區域
+├── nodriver_goliveasia_area_auto_select         # 階段 5：區域選擇
+├── nodriver_goliveasia_seat_auto_select         # 階段 5：對號座位選擇
+├── nodriver_goliveasia_assign_ticket_number     # 階段 6：站票區張數設定
+├── nodriver_goliveasia_verify                   # 階段 7：偵測真人驗證並通知使用者
+├── nodriver_goliveasia_order_access_code        # 階段 8：預售／會員存取碼輸入
+├── nodriver_goliveasia_ticket_agree             # 階段 9：同意條款
+├── nodriver_goliveasia_confirm_order            # 階段 10：送出購票人資料，前往付款頁
+├── nodriver_goliveasia_check_queue_status       # 階段 11：頁內排隊偵測
+├── nodriver_goliveasia_handle_queue             # 階段 11：ThaiTicketMajor 等候室
+└── nodriver_goliveasia_error_handler            # 階段 12：伺服器錯誤重試與退避
 ```
 
 ### 🌐 **其他平台**

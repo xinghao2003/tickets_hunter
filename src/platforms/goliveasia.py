@@ -43,13 +43,30 @@ from nodriver_common import (
 
 
 __all__ = [
+    "nodriver_goliveasia_login",
+    "nodriver_goliveasia_check_login_status",
+    "nodriver_goliveasia_handle_login_popup",
+    "nodriver_goliveasia_event_page",
+    "nodriver_goliveasia_event_page_buy_button",
+    "nodriver_goliveasia_date_auto_select",
+    "nodriver_goliveasia_get_sections",
+    "nodriver_goliveasia_area_auto_select",
+    "nodriver_goliveasia_seat_auto_select",
+    "nodriver_goliveasia_assign_ticket_number",
+    "nodriver_goliveasia_verify",
+    "nodriver_goliveasia_order_access_code",
+    "nodriver_goliveasia_ticket_agree",
+    "nodriver_goliveasia_confirm_order",
+    "nodriver_goliveasia_check_queue_status",
+    "nodriver_goliveasia_handle_queue",
+    "nodriver_goliveasia_error_handler",
     "nodriver_goliveasia_main",
 ]
 
-_TTM_BASE = "golive-asia.thaiticketmajor.com"
-_GOLIVE_LOGIN_URL = "https://www.golive-asia.com/login"
-_TTM_WAIT_BASE = "wait.thaiticketmajor.com"
-_TTM_GATEKEEPER_BASE = "gatekeeper.thaiticketmajor.com"
+CONST_GOLIVEASIA_TTM_DOMAIN = "golive-asia.thaiticketmajor.com"
+CONST_GOLIVEASIA_LOGIN_URL = "https://www.golive-asia.com/login"
+CONST_GOLIVEASIA_TTM_WAIT_DOMAIN = "wait.thaiticketmajor.com"
+CONST_GOLIVEASIA_TTM_GATEKEEPER_DOMAIN = "gatekeeper.thaiticketmajor.com"
 
 # Stage 2: bad credentials do not fix themselves, and the main loop re-enters
 # the login handler on every pass while the URL stays on /login. Without a cap
@@ -73,15 +90,15 @@ def _get_current_url(tab):
 def _is_ttm_url(url):
     url_lower = (url or "").lower()
     return (
-        _TTM_BASE in url_lower or
-        _TTM_WAIT_BASE in url_lower or
-        _TTM_GATEKEEPER_BASE in url_lower
+        CONST_GOLIVEASIA_TTM_DOMAIN in url_lower or
+        CONST_GOLIVEASIA_TTM_WAIT_DOMAIN in url_lower or
+        CONST_GOLIVEASIA_TTM_GATEKEEPER_DOMAIN in url_lower
     )
 
 
 def _is_ttm_booking_url(url):
     url_lower = (url or "").lower()
-    return _TTM_BASE in url_lower and any(page in url_lower for page in (
+    return CONST_GOLIVEASIA_TTM_DOMAIN in url_lower and any(page in url_lower for page in (
         'verify.php',
         'verify_condition',
         'zones.php',
@@ -354,7 +371,7 @@ def _mark_current_zone_failed(url, debug, reason):
         debug.log(f"[GOLIVEASIA SEAT] {reason}; section unknown")
 
 
-async def _ttm_back_to_zones(tab, config_dict):
+async def _back_to_area_page(tab, config_dict):
     debug = util.create_debug_logger(config_dict)
 
     try:
@@ -379,12 +396,12 @@ async def _goto_login(tab, config_dict, source_url=None):
         _remember_event_url(source_url)
 
     debug.log("[GOLIVEASIA LOGIN] Navigating to login page")
-    await tab.get(_GOLIVE_LOGIN_URL)
+    await tab.get(CONST_GOLIVEASIA_LOGIN_URL)
     await asyncio.sleep(random.uniform(1.0, 2.0))
 
 
-async def _handle_login_modal(tab, config_dict):
-    """Detect and handle the 'Sign In to Proceed' overlay modal after BUY NOW click."""
+async def nodriver_goliveasia_handle_login_popup(tab, config_dict):
+    """Stage 3: Detect and handle the 'Sign In to Proceed' overlay modal after BUY NOW click."""
     debug = util.create_debug_logger(config_dict)
 
     try:
@@ -424,8 +441,8 @@ async def _handle_login_modal(tab, config_dict):
     return False
 
 
-async def _handle_buy_now_dropdown(tab, config_dict):
-    """Click a visible sale option when BUY NOW opens a dropdown menu."""
+async def nodriver_goliveasia_event_page_buy_button(tab, config_dict):
+    """Stage 3: Click a visible sale option when BUY NOW opens a dropdown menu."""
     debug = util.create_debug_logger(config_dict)
 
     try:
@@ -495,8 +512,8 @@ async def _handle_buy_now_dropdown(tab, config_dict):
     return False
 
 
-async def _check_logged_in(tab):
-    """Check if user is logged in on golive-asia.com."""
+async def nodriver_goliveasia_check_login_status(tab):
+    """Stage 2: Check if user is logged in on golive-asia.com."""
     try:
         result = await tab.evaluate('''
             (function() {
@@ -528,18 +545,18 @@ async def _check_logged_in(tab):
 
 # ---------- golive-asia.com (marketing site) ----------
 
-async def _goliveasia_event_detail(tab, config_dict):
-    """Event/presale page on golive-asia.com — click BUY NOW to enter booking."""
+async def nodriver_goliveasia_event_page(tab, config_dict):
+    """Stage 3: Event/presale page on golive-asia.com — click BUY NOW to enter booking."""
     debug = util.create_debug_logger(config_dict)
 
     # Guard: don't keep clicking BUY NOW in a loop
     if _state.get("buy_now_clicked", False):
-        dropdown_handled = await _handle_buy_now_dropdown(tab, config_dict)
+        dropdown_handled = await nodriver_goliveasia_event_page_buy_button(tab, config_dict)
         if dropdown_handled:
             return True
 
         # Check if a login modal appeared
-        modal_handled = await _handle_login_modal(tab, config_dict)
+        modal_handled = await nodriver_goliveasia_handle_login_popup(tab, config_dict)
         if modal_handled:
             return True
 
@@ -558,7 +575,7 @@ async def _goliveasia_event_detail(tab, config_dict):
         await _goliveasia_action_sleep(config_dict, 0.8, 1.6)
 
         # Check if logged in first
-        is_logged_in = await _check_logged_in(tab)
+        is_logged_in = await nodriver_goliveasia_check_login_status(tab)
         if not is_logged_in:
             debug.log("[GOLIVEASIA EVENT] Not logged in — redirecting to login")
             current_url = _get_current_url(tab)
@@ -585,11 +602,11 @@ async def _goliveasia_event_detail(tab, config_dict):
             await asyncio.sleep(random.uniform(1.0, 2.0))
 
             # Check if login modal appeared instead of redirect
-            modal_handled = await _handle_login_modal(tab, config_dict)
+            modal_handled = await nodriver_goliveasia_handle_login_popup(tab, config_dict)
             if modal_handled:
                 return True
 
-            dropdown_handled = await _handle_buy_now_dropdown(tab, config_dict)
+            dropdown_handled = await nodriver_goliveasia_event_page_buy_button(tab, config_dict)
             if dropdown_handled:
                 return True
 
@@ -617,8 +634,8 @@ async def _goliveasia_event_detail(tab, config_dict):
     return False
 
 
-async def _goliveasia_login(tab, config_dict):
-    """Login page on golive-asia.com/login — auto-fill email/password."""
+async def nodriver_goliveasia_login(tab, config_dict):
+    """Stage 2: Login page on golive-asia.com/login — auto-fill email/password."""
     debug = util.create_debug_logger(config_dict)
 
     golive_account = config_dict.get("accounts", {}).get("goliveasia_account", "").strip()
@@ -812,8 +829,8 @@ async def _notify_human_verification_required(tab, config_dict, debug):
     await _focus_tab_for_manual_action(tab, debug)
 
 
-async def _check_human_verification_required(tab, config_dict):
-    """Detect human-verification challenges on any GoLive-related page."""
+async def nodriver_goliveasia_verify(tab, config_dict):
+    """Stage 7: Detect human-verification challenges on any GoLive-related page."""
     debug = util.create_debug_logger(config_dict)
 
     try:
@@ -880,8 +897,8 @@ async def _detect_server_error_page(tab):
         return None
 
 
-async def _handle_server_error_page(tab, url, config_dict):
-    """Reload transient 5xx pages, then restart from event page after repeated failures."""
+async def nodriver_goliveasia_error_handler(tab, url, config_dict):
+    """Stage 12: Reload transient 5xx pages, then restart from event page after repeated failures."""
     data = await _detect_server_error_page(tab)
     if not data:
         _state.pop("server_error_retries", None)
@@ -963,8 +980,8 @@ async def _handle_server_error_page(tab, url, config_dict):
     return True
 
 
-async def _ttm_enter_access_code(tab, config_dict):
-    """Access-code gate for presale/member/exclusive entry."""
+async def nodriver_goliveasia_order_access_code(tab, config_dict):
+    """Stage 8: Access-code gate for presale/member/exclusive entry."""
     debug = util.create_debug_logger(config_dict)
     codes = _get_access_codes(config_dict)
 
@@ -1146,8 +1163,8 @@ async def _ttm_enter_access_code(tab, config_dict):
         return False
 
 
-async def _ttm_accept_conditions(tab, config_dict):
-    """Conditions page — accept T&Cs and click Buy Ticket."""
+async def nodriver_goliveasia_ticket_agree(tab, config_dict):
+    """Stage 9: Conditions page — accept T&Cs and click Buy Ticket."""
     debug = util.create_debug_logger(config_dict)
     debug.log("[GOLIVEASIA TTM] On conditions page")
 
@@ -1197,8 +1214,8 @@ async def _ttm_accept_conditions(tab, config_dict):
     return False
 
 
-async def _ttm_select_date(tab, config_dict):
-    """Zones page date selector — choose #rdId before selecting a section."""
+async def nodriver_goliveasia_date_auto_select(tab, config_dict):
+    """Stage 4: Zones page date selector — choose #rdId before selecting a section."""
     debug = util.create_debug_logger(config_dict)
 
     date_auto_select = config_dict.get("date_auto_select", {})
@@ -1313,8 +1330,8 @@ async def _ttm_select_date(tab, config_dict):
     return False
 
 
-async def _ttm_get_available_zones(tab, config_dict):
-    """Read the Seats Available popup data without opening the popup."""
+async def nodriver_goliveasia_get_sections(tab, config_dict):
+    """Stage 5: Read the Seats Available popup data without opening the popup."""
     debug = util.create_debug_logger(config_dict)
 
     try:
@@ -1395,8 +1412,8 @@ async def _ttm_get_available_zones(tab, config_dict):
     return []
 
 
-async def _ttm_select_zone(tab, config_dict):
-    """Zone/section selection page (Step 1/4) — select area from image map."""
+async def nodriver_goliveasia_area_auto_select(tab, config_dict):
+    """Stage 5: Zone/section selection page (Step 1/4) — select area from image map."""
     debug = util.create_debug_logger(config_dict)
 
     area_auto_select = config_dict.get("area_auto_select", {})
@@ -1443,7 +1460,7 @@ async def _ttm_select_zone(tab, config_dict):
         pacing = _get_goliveasia_pacing(config_dict)
         available_zones = []
         if pacing["use_availability_fetch"]:
-            available_zones = await _ttm_get_available_zones(tab, config_dict)
+            available_zones = await nodriver_goliveasia_get_sections(tab, config_dict)
         elif not _state.get("goliveasia_avail_fetch_skip_logged", False):
             debug.log("[GOLIVEASIA AVAIL] Skipping availability popup fetch to reduce booking-page request volume")
             _state["goliveasia_avail_fetch_skip_logged"] = True
@@ -1567,8 +1584,8 @@ async def _ttm_select_zone(tab, config_dict):
     return False
 
 
-async def _ttm_select_seats(tab, config_dict):
-    """Seat selection page (Step 2/4) — pick available seats from grid."""
+async def nodriver_goliveasia_seat_auto_select(tab, config_dict):
+    """Stage 5: Seat selection page (Step 2/4) — pick available seats from grid."""
     debug = util.create_debug_logger(config_dict)
     ticket_number = config_dict.get("ticket_number", 2)
     allow_non_adjacent = config_dict.get("advanced", {}).get("disable_adjacent_seat", False)
@@ -1638,7 +1655,7 @@ async def _ttm_select_seats(tab, config_dict):
             current_url = tab.url if hasattr(tab, 'url') else str(tab.target.url)
             _mark_current_zone_failed(current_url, debug, "No available seats")
 
-            await _ttm_back_to_zones(tab, config_dict)
+            await _back_to_area_page(tab, config_dict)
             return True
 
         if len(available_seats) < ticket_number:
@@ -1649,7 +1666,7 @@ async def _ttm_select_seats(tab, config_dict):
                 f"Only {len(available_seats)} available seats for requested {ticket_number}"
             )
 
-            await _ttm_back_to_zones(tab, config_dict)
+            await _back_to_area_page(tab, config_dict)
             return True
 
         # Select up to ticket_number seats
@@ -1661,7 +1678,7 @@ async def _ttm_select_seats(tab, config_dict):
                 reason = f"Only {len(to_select)} selectable seats for requested {ticket_number}"
             _mark_current_zone_failed(current_url, debug, reason)
 
-            await _ttm_back_to_zones(tab, config_dict)
+            await _back_to_area_page(tab, config_dict)
             return True
 
         selected_count = 0
@@ -1691,7 +1708,7 @@ async def _ttm_select_seats(tab, config_dict):
                 f"Selected {selected_count} seats for requested {ticket_number}"
             )
 
-            await _ttm_back_to_zones(tab, config_dict)
+            await _back_to_area_page(tab, config_dict)
             return True
 
         await _goliveasia_action_sleep(config_dict, 1.0, 2.0)
@@ -1716,13 +1733,13 @@ async def _ttm_select_seats(tab, config_dict):
             current_url = tab.url if hasattr(tab, 'url') else str(tab.target.url)
             if 'fixed.php' in current_url:
                 _mark_current_zone_failed(current_url, debug, "Book Now did not advance")
-                await _ttm_back_to_zones(tab, config_dict)
+                await _back_to_area_page(tab, config_dict)
             return True
         else:
             debug.log("[GOLIVEASIA SEAT] Book Now link not found")
             current_url = tab.url if hasattr(tab, 'url') else str(tab.target.url)
             _mark_current_zone_failed(current_url, debug, "Book Now link not found")
-            await _ttm_back_to_zones(tab, config_dict)
+            await _back_to_area_page(tab, config_dict)
             return True
 
     except Exception as exc:
@@ -1731,8 +1748,8 @@ async def _ttm_select_seats(tab, config_dict):
     return False
 
 
-async def _ttm_festival_select(tab, config_dict):
-    """Festival/standing section — select quantity (no individual seats)."""
+async def nodriver_goliveasia_assign_ticket_number(tab, config_dict):
+    """Stage 6: Festival/standing section — select quantity (no individual seats)."""
     debug = util.create_debug_logger(config_dict)
     ticket_number = config_dict.get("ticket_number", 2)
 
@@ -1797,7 +1814,7 @@ async def _ttm_festival_select(tab, config_dict):
         if result in ('no_quantity_control', 'sold_out'):
             current_url = tab.url if hasattr(tab, 'url') else str(tab.target.url)
             _mark_current_zone_failed(current_url, debug, f"Festival quantity result {result}")
-            await _ttm_back_to_zones(tab, config_dict)
+            await _back_to_area_page(tab, config_dict)
             return True
 
         await _goliveasia_action_sleep(config_dict, 1.0, 2.0)
@@ -1822,12 +1839,12 @@ async def _ttm_festival_select(tab, config_dict):
             current_url = tab.url if hasattr(tab, 'url') else str(tab.target.url)
             if 'festival.php' in current_url:
                 _mark_current_zone_failed(current_url, debug, "Festival Book Now did not advance")
-                await _ttm_back_to_zones(tab, config_dict)
+                await _back_to_area_page(tab, config_dict)
             return True
         else:
             current_url = tab.url if hasattr(tab, 'url') else str(tab.target.url)
             _mark_current_zone_failed(current_url, debug, "Festival Book Now link not found")
-            await _ttm_back_to_zones(tab, config_dict)
+            await _back_to_area_page(tab, config_dict)
             return True
 
     except Exception as exc:
@@ -1847,8 +1864,8 @@ def _notify_order_reached(config_dict, message="[GOLIVEASIA] Order page reached!
     _state["payment_logged"] = True
 
 
-async def _ttm_enroll(tab, config_dict):
-    """Enrollment/details page — submit pre-filled attendee form."""
+async def nodriver_goliveasia_confirm_order(tab, config_dict):
+    """Stage 10: Enrollment/details page — submit pre-filled attendee form."""
     debug = util.create_debug_logger(config_dict)
     debug.log("[GOLIVEASIA ENROLL] On attendee details page")
     _notify_order_reached(config_dict)
@@ -1905,8 +1922,8 @@ async def _ttm_enroll(tab, config_dict):
     return False
 
 
-async def _goliveasia_check_queue_status(tab, config_dict, force_show_debug=False):
-    """Detect in-page/overlay queue indicators (non Queue-IT)."""
+async def nodriver_goliveasia_check_queue_status(tab, config_dict, force_show_debug=False):
+    """Stage 11: Detect in-page/overlay queue indicators (non Queue-IT)."""
     debug = util.create_debug_logger(config_dict)
 
     try:
@@ -1979,8 +1996,8 @@ async def _goliveasia_check_queue_status(tab, config_dict, force_show_debug=Fals
         return False
 
 
-async def _ttm_waiting_room(tab, config_dict):
-    """Handle ThaiTicketMajor waiting-room pages before the booking engine opens."""
+async def nodriver_goliveasia_handle_queue(tab, config_dict):
+    """Stage 11: Handle ThaiTicketMajor waiting-room pages before the booking engine opens."""
     debug = util.create_debug_logger(config_dict)
 
     try:
@@ -2139,7 +2156,7 @@ async def _ttm_waiting_room(tab, config_dict):
 # ---------- Main router ----------
 
 async def nodriver_goliveasia_main(tab, url, config_dict):
-    """Go Live Asia main function — routes based on URL patterns.
+    """Stage 3: Go Live Asia main function — routes based on URL patterns.
 
     Handles two domains:
       - golive-asia.com: marketing site (event detail, login)
@@ -2167,19 +2184,19 @@ async def nodriver_goliveasia_main(tab, url, config_dict):
         return False
 
     should_scan_ttm_page = _is_ttm_url(url)
-    if should_scan_ttm_page and await _handle_server_error_page(tab, url, config_dict):
+    if should_scan_ttm_page and await nodriver_goliveasia_error_handler(tab, url, config_dict):
         return False
 
-    if should_scan_ttm_page and await _check_human_verification_required(tab, config_dict):
+    if should_scan_ttm_page and await nodriver_goliveasia_verify(tab, config_dict):
         return False
 
     # ----- Queue handling -----
     try:
         url_lower = url.lower()
-        if _TTM_WAIT_BASE in url_lower or _TTM_GATEKEEPER_BASE in url_lower:
+        if CONST_GOLIVEASIA_TTM_WAIT_DOMAIN in url_lower or CONST_GOLIVEASIA_TTM_GATEKEEPER_DOMAIN in url_lower:
             if _state.get("ttm_wait_enter_time") is None:
                 _state["ttm_wait_enter_time"] = time.time()
-            return await _ttm_waiting_room(tab, config_dict)
+            return await nodriver_goliveasia_handle_queue(tab, config_dict)
         else:
             if _state.get("ttm_wait_enter_time") is not None:
                 elapsed = time.time() - _state["ttm_wait_enter_time"]
@@ -2208,7 +2225,7 @@ async def nodriver_goliveasia_main(tab, url, config_dict):
                 'checkout' not in url_lower
             ) or _state.get("goliveasia_overlay_queue_seen", False)
             if should_scan_overlay_queue:
-                is_overlay_queue = await _goliveasia_check_queue_status(tab, config_dict)
+                is_overlay_queue = await nodriver_goliveasia_check_queue_status(tab, config_dict)
                 if is_overlay_queue:
                     _state["goliveasia_overlay_queue_seen"] = True
                     return False
@@ -2222,21 +2239,21 @@ async def nodriver_goliveasia_main(tab, url, config_dict):
 
     try:
         # ===== Payment / success detection =====
-        if '/payment' in url and _TTM_BASE not in url:
+        if '/payment' in url and CONST_GOLIVEASIA_TTM_DOMAIN not in url:
             # External payment gateway
             _notify_order_reached(config_dict, "[GOLIVEASIA] Payment page reached!")
             return True
 
         # ===== golive-asia.com pages =====
-        if _TTM_BASE not in url:
+        if CONST_GOLIVEASIA_TTM_DOMAIN not in url:
             if '/login' in url:
                 _state["buy_now_clicked"] = False
-                result = await _goliveasia_login(tab, config_dict)
+                result = await nodriver_goliveasia_login(tab, config_dict)
 
             elif '/event-detail/' in url or '/event/presale/' in url:
                 _remember_event_url(url)
                 _state["last_activity"] = url
-                result = await _goliveasia_event_detail(tab, config_dict)
+                result = await nodriver_goliveasia_event_page(tab, config_dict)
 
             elif '/home' in url or url.endswith('.com/') or url.endswith('.com'):
                 # Homepage — check if we should redirect to a specific event
@@ -2253,39 +2270,39 @@ async def nodriver_goliveasia_main(tab, url, config_dict):
 
         if 'verify.php' in url:
             # Access-code gate for presale/member/exclusive queue entry.
-            result = await _ttm_enter_access_code(tab, config_dict)
+            result = await nodriver_goliveasia_order_access_code(tab, config_dict)
 
         elif 'verify_condition' in url:
             # Conditions page — accept T&Cs
             _state["fail_list"] = []
             _state["current_zone"] = ""
-            result = await _ttm_accept_conditions(tab, config_dict)
+            result = await nodriver_goliveasia_ticket_agree(tab, config_dict)
 
         elif 'zones.php' in url:
             # Step 1/4: Zone/section selection
             _state["last_zones_url"] = url
-            is_date_ready = await _ttm_select_date(tab, config_dict)
+            is_date_ready = await nodriver_goliveasia_date_auto_select(tab, config_dict)
             if is_date_ready:
                 current_url = _get_current_url(tab)
                 if current_url != url:
                     _state["last_zones_url"] = current_url
                     result = True
                 else:
-                    result = await _ttm_select_zone(tab, config_dict)
+                    result = await nodriver_goliveasia_area_auto_select(tab, config_dict)
             else:
                 result = False
 
         elif 'fixed.php' in url:
             # Step 2/4: Fixed/reserved seat selection
-            result = await _ttm_select_seats(tab, config_dict)
+            result = await nodriver_goliveasia_seat_auto_select(tab, config_dict)
 
         elif 'festival.php' in url:
             # Step 2/4: Festival/standing — quantity selection
-            result = await _ttm_festival_select(tab, config_dict)
+            result = await nodriver_goliveasia_assign_ticket_number(tab, config_dict)
 
         elif 'enroll.php' in url:
             # Attendee details — proceed to payment
-            result = await _ttm_enroll(tab, config_dict)
+            result = await nodriver_goliveasia_confirm_order(tab, config_dict)
 
         elif 'payment' in url or 'checkout' in url or 'confirm' in url:
             _notify_order_reached(config_dict, "[GOLIVEASIA] Payment/checkout page reached!")
