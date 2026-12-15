@@ -1,7 +1,7 @@
 # Active Polling Pattern（主動輪詢機制）
 
 **文件說明**：定義冷卻刷新期間的等待與輪詢標準模式
-**最後更新**：2026-02-13
+**最後更新**：2026-11-04
 
 > ⚠️ **文件狀態**：Active Polling 為設計概念，尚未實作。目前所有平台統一使用 **Simple Wait 模式**。
 
@@ -20,11 +20,11 @@
 > **重要**：所有平台的冷卻重載順序統一為 **Sleep → Reload**，
 > 確保 reload 後取得的最新資料能立即被檢查，不被冷卻等待浪費。
 
-### 標準模板
+### 標準範本
 
 ```python
 # Simple Wait Pattern - 標準模板（所有平台統一）
-interval = config_dict["advanced"].get("auto_reload_page_interval", 0)
+interval = util.get_reload_interval(config_dict)  # 區間刷新開啟時，每次呼叫重新取值
 if interval > 0:
     debug.log(f"[STAGE SELECT] Waiting {interval}s before reload...")
     await asyncio.sleep(interval)   # 1. 先等待冷卻
@@ -40,15 +40,14 @@ except Exception:
 
 #### Stage 4: 日期選擇
 
-**檔案**：`nodriver_tixcraft.py`
-**函數**：`nodriver_tixcraft_date_auto_select()`
-**行號**：4589-4600
+**檔案**：`src/platforms/tixcraft.py`
+**函式**：`nodriver_tixcraft_date_auto_select()`
 
 ```python
 # Auto refresh if no date was selected (for strict mode or sold out scenarios)
 if not is_date_clicked:
     # Simple wait mode (consistent with TicketPlus/iBon/FamiTicket)
-    interval = config_dict["advanced"].get("auto_reload_page_interval", 0)
+    interval = util.get_reload_interval(config_dict)
     if interval > 0:
         debug.log(f"[DATE SELECT] Waiting {interval}s before reload...")
         await asyncio.sleep(interval)
@@ -62,14 +61,13 @@ if not is_date_clicked:
 
 #### Stage 5: 區域選擇
 
-**檔案**：`nodriver_tixcraft.py`
-**函數**：`nodriver_tixcraft_area_auto_select()`
-**行號**：4712-4723
+**檔案**：`src/platforms/tixcraft.py`
+**函式**：`nodriver_tixcraft_area_auto_select()`
 
 ```python
 # Auto refresh if needed (simple wait mode, consistent with TicketPlus/iBon/FamiTicket)
 if is_need_refresh:
-    interval = config_dict["advanced"].get("auto_reload_page_interval", 0)
+    interval = util.get_reload_interval(config_dict)
     if interval > 0:
         debug.log(f"[AREA SELECT] Waiting {interval}s before reload...")
         await asyncio.sleep(interval)
@@ -83,7 +81,8 @@ if is_need_refresh:
 
 ### 新平台實作檢查清單
 
-- [ ] 使用 `config_dict["advanced"]["auto_reload_page_interval"]` 取得間隔
+- [ ] 使用 `util.get_reload_interval(config_dict)` 取得等待秒數（支援區間刷新；判斷與等待共用同一個變數，不要呼叫兩次）
+- [ ] 節流或逾時計算（非刷新等待）直接讀 `auto_reload_page_interval`，不要用區間取值
 - [ ] **先** `asyncio.sleep(interval)` **再** `tab.reload()`（Sleep → Reload 順序）
 - [ ] 使用 `debug.log()` 輸出除錯訊息
 - [ ] `tab.reload()` 包在 try/except 中
@@ -94,14 +93,14 @@ if is_need_refresh:
 ## 設計概念：Active Polling Pattern（待實作）
 
 > 以下描述的 Active Polling 機制為**設計概念**，目前尚未在任何平台實作。
-> 保留作為未來優化方向的參考。
+> 保留作為未來最佳化方向的參考。
 
 ### 問題背景
 
 在搶票過程中，當頁面需要刷新重試時，通常會有一個冷卻間隔（`auto_reload_page_interval`）。Simple Wait 使用單一 `sleep()` 等待整個間隔，導致：
 
 - **錯過快速出現的票**：票可能在等待期間出現，但 bot 在睡眠中
-- **反應延遲**：必須等完整個間隔才能檢測
+- **反應延遲**：必須等完整個間隔才能偵測
 - **時機流失**：熱門票券可能在幾秒內售罄
 
 ### 設計方案
@@ -137,7 +136,7 @@ poll_count = int(interval * 5)  # interval 秒 / 0.2 秒 = 輪詢次數
 | 10s | 50 次 | 每 0.2s 檢查 |
 | 15s | 75 次 | 每 0.2s 檢查 |
 
-### 概念模板
+### 概念範本
 
 ```python
 # Active Polling Pattern - 概念模板（待實作）
@@ -193,7 +192,7 @@ except Exception:
 |------|------|---------|
 | v2.0 | 2026-02-13 | 重構文件：區分 Simple Wait（已實作）與 Active Polling（設計中） |
 | | | 修正範例：`print()` → `debug.log()` |
-| | | 更新行號：4589-4600（日期）、4712-4723（區域） |
+| | | 更新程式碼參照（日期、區域） |
 | v1.0 | 2025-12-17 | 初版：建立 Active Polling Pattern 文件 |
 
 ---

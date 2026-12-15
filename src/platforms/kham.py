@@ -14,6 +14,7 @@ import random
 import re
 import time
 import traceback
+import urllib.parse
 import webbrowser
 
 from zendriver import cdp
@@ -22,7 +23,10 @@ import util
 from nodriver_common import (
     asyncio_sleep_with_pause_check,
     check_and_handle_pause,
+    get_card_prefix,
+    CONST_NATIVE_INPUT_SETTER_JS,
     nodriver_check_checkbox,
+    nodriver_force_check_checkbox,
     nodriver_check_modal_dialog_popup,
     nodriver_get_captcha_image_from_dom_snapshot,
     play_sound_while_ordering,
@@ -32,6 +36,7 @@ from nodriver_common import (
     CONST_FROM_TOP_TO_BOTTOM,
     CONST_MAXBOT_ANSWER_ONLINE_FILE,
     CONST_MAXBOT_INT28_FILE,
+    CONST_UTK_RWD_TENANTS,
 )
 
 __all__ = [
@@ -53,6 +58,7 @@ __all__ = [
     "nodriver_kham_seat_type_auto_select",
     "nodriver_kham_seat_auto_select",
     "nodriver_kham_seat_main",
+    "nodriver_kham_handle_seat_unavailable",
     "nodriver_udn_seat_auto_select",
     "nodriver_udn_seat_select_ticket_type",
     "nodriver_udn_seat_main",
@@ -63,10 +69,535 @@ __all__ = [
     "nodriver_ticket_close_dialog_with_retry",
     "nodriver_ticket_allow_not_adjacent_seat",
     "nodriver_ticket_switch_to_auto_seat",
+    "is_utk_rwd_url",
 ]
+
+# Seconds to let a reloaded page settle before reading its DOM: tab.reload()
+# returns once CDP sends Page.reload, before the new document parses (~200ms on
+# UTK0204). Same 0.5s nodriver_kham_date_auto_select waits after its reload.
+CONST_KHAM_RELOAD_SETTLE = 0.5
+
+# Login page (UTK1306) captcha: field #CHK, image #chk_pic. A wrong answer
+# reloads the image with a new ts= in its src.
+CONST_KHAM_LOGIN_CAPTCHA_LENGTH = 4
+CONST_KHAM_LOGIN_CAPTCHA_VALUE_JS = '(() => { const el = document.querySelector("#CHK"); return el ? el.value : ""; })()'
+CONST_KHAM_LOGIN_CAPTCHA_SRC_JS = '(() => { const el = document.getElementById("chk_pic"); return el ? el.src : ""; })()'
+CONST_KHAM_LOGIN_CAPTCHA_CLEAR_JS = '(() => { const el = document.querySelector("#CHK"); if (el) el.value = ""; return !!el; })()'
+
+# Seat mode on the kham area page (#458): see _kham_read_seat_mode. buyC left
+# unset 300 ms after DOMContentLoaded means the page has no ready handler that
+# sets it, and Send() then routes to 電腦配位.
+CONST_KHAM_SEAT_MODE_JS = '''
+(() => {
+    if (!document.querySelector('#BUY_TYPE_2')) return 'none';
+    if (typeof buyC === 'undefined') {
+        const nav = performance.getEntriesByType('navigation')[0];
+        const dcl = nav ? nav.domContentLoadedEventEnd : 0;
+        if (document.readyState === 'loading' || !dcl || performance.now() - dcl < 300) {
+            return 'loading';
+        }
+        return 'auto';
+    }
+    return String(buyC) === '2' ? 'auto' : 'manual';
+})()
+'''
+CONST_KHAM_SEAT_MODE_TIMEOUT = 1.5
+CONST_KHAM_SEAT_MODE_POLL = 0.1
+
+# Presale box shown by VipSellCheck() after 立即訂購 on UTK0201_00 (#456).
+# The home page also has a .popoutBG (an ad banner), so the box is only the
+# one holding #ID1 and a DoVIPLogin 送出. #TR2 (#ID2) is shown only for the
+# account + password kind (AUTHENTICATION_TYPE 1). The banner may come first in
+# the DOM, so every .popoutBG is checked, not just the first.
+CONST_KHAM_VIP_POPUP_FIND_JS = '''
+    const findVipPopup = () => Array.from(document.querySelectorAll('.popoutBG')).find((el) =>
+        getComputedStyle(el).display !== 'none'
+        && el.querySelector('#ID1') && el.querySelector('#L_ID1')
+        && el.querySelector('button[onclick*="DoVIPLogin"]')) || null;
+'''
+CONST_KHAM_VIP_POPUP_JS = '''
+(() => {''' + CONST_KHAM_VIP_POPUP_FIND_JS + '''
+    const popup = findVipPopup();
+    if (!popup) return { open: false };
+    const input = popup.querySelector('#ID1');
+    const label = popup.querySelector('#L_ID1');
+    const tr2 = popup.querySelector('#TR2');
+    return {
+        open: true,
+        label: (label.textContent || '').trim(),
+        twoField: !!tr2 && getComputedStyle(tr2).display !== 'none',
+        hasValue: input.value.length > 0,
+    };
+})()
+'''
+# 更新票數 on the kham area page (#457): refreshArea() rebuilds #salesTable by
+# AJAX. Only used when idle (isClick false), as refreshArea() ignores a call
+# while a request is in flight.
+CONST_KHAM_REFRESH_AREA_SELECTOR = 'div.btn-update[onclick*="refreshArea"]'
+CONST_KHAM_REFRESH_AREA_READY_JS = '''
+(() => !!document.querySelector('div.btn-update[onclick*="refreshArea"]')
+    && typeof refreshArea === 'function'
+    && !!document.querySelector('#salesTable')
+    && (typeof isClick === 'undefined' || !isClick))()
+'''
+CONST_KHAM_REFRESH_AREA_TIMEOUT = 3.0
+
+# Native alerts closed automatically (#452): only "area/seats gone" wording.
+CONST_KHAM_SOLD_OUT_ALERT_KEYWORDS = ("已售完", "售完", "已無可配座位", "無可配座位", "已被購買", "別人搶先一步")
+
+CONST_KHAM_VIP_CODE_KEYWORDS = ("會員", "序號", "代碼", "優惠", "驗證碼", "驗証碼")
+CONST_KHAM_VIP_CARD_KEYWORDS = ("信用卡", "卡號")
+# Generic code words, checked after the card words: "信用卡認證" stays a card.
+CONST_KHAM_VIP_WEAK_CODE_KEYWORDS = ("認證", "通關", "代號")
+CONST_KHAM_VIP_CARD_LENGTH_RE = re.compile(r"前([6６六8８八])[碼位]")
+CONST_KHAM_VIP_CARD_DIGITS = {"6": 6, "６": 6, "六": 6, "8": 8, "８": 8, "八": 8}
+# Tries to fill and send the presale box before it is left to the user.
+CONST_KHAM_VIP_SEND_MAX_TRIES = 3
+
+
+def _parse_remaining_seats(row_text):
+    """Remaining seats for an area row - the last column of the kham table.
+
+    Reads the whole trailing token ("... 4,280 50" -> 50), not the last
+    character. Returns None when that token is not a number (button label,
+    empty cell, sold-out marker); callers treat None as "unknown, let it through".
+    """
+    if not row_text:
+        return None
+    tokens = row_text.split()
+    if not tokens:
+        return None
+    candidate = tokens[-1].replace(',', '')
+    return int(candidate) if candidate.isdigit() else None
+
+
+# The only reply meaning the order reached the cart; anything else (bad or empty
+# captcha, no seat chosen) is a failure. An allowlist, since the exact
+# wrong-captcha wording is unknown.
+CONST_KHAM_CART_SUCCESS_KEYWORDS = ("加入購物車",)
+
+
+def _is_cart_success_message(dialog_text):
+    """True when a post-submit dialog says the order reached the cart.
+
+    kham answers an add-to-cart over AJAX with JavaScript rather than
+    navigating, so the dialog text is the only immediate signal.
+    """
+    if not dialog_text:
+        return False
+    return any(kw in dialog_text for kw in CONST_KHAM_CART_SUCCESS_KEYWORDS)
+
 
 # Module-level state (replaces global kham_dict)
 _state = {}
+
+
+# ====================================================================================
+# UTK RWD sites: 中職售票 (中信兄弟 / 味全龍 / 富邦悍將) and the basketball teams on the
+# same system (中信特攻 under tix.ctbcsports.com/DEA, 臺北富邦勇士)
+# The ASP.NET Core rewrite of the kham UTK system. Pages keep the kham ids
+# (#CHK, setType, table#TBL, addShoppingCart, #dialog-message) but drop the
+# /application/utkNN/ prefix and .aspx (/UTK0201_?PRODUCT_ID=), may sit under a
+# virtual directory (/BROTHERS/UTK0201_), and log in through a popup that every
+# page carries (#MASTER_ACCOUNT, #MASTER_PASSWORD, #MASTER_CHK, doMasterLogin()).
+# ====================================================================================
+
+# Per-site differences live in CONST_UTK_RWD_TENANTS (nodriver_common), keyed by host.
+CONST_UTK_RWD_PAGE_PATTERN = re.compile(r"UTK(\d{2})(\d{2})_(\w*)", re.IGNORECASE)
+CONST_UTK_RWD_HOME_PAGE = "utk0101_"
+# 味全龍's cart is /UTK0206_02, the other two /UTK0206_: both are the checkout.
+CONST_UTK_RWD_CART_PAGE = "utk0206_"
+# Pages that add to cart; a guest there only gets "【帳號】不為空值！" back.
+CONST_UTK_RWD_ORDER_PAGES = ("/utk0205_.aspx", "/utk0202_.aspx", "/utk0201_001.aspx")
+# The popup copy lists every performance; the inline table stops at four.
+CONST_UTK_RWD_DATE_ROW_SELECTORS = (
+    "#PerformanceListTable_popup table.ss tr",
+    "#PerformanceListTable table.ss tr",
+)
+CONST_UTK_RWD_AREA_ROW_SELECTOR = "table.f1 > tbody > tr.saleTr"
+# A free RWD seat has no class: it is a #TBL cell drawn with seat-empty_N.png
+# (N = facing) and titled with the seat name; taken seats get no title.
+CONST_UTK_RWD_EMPTY_SEAT_IMG = "seat-empty_"
+# Basketball courts (host + path prefix). Their seat maps keep the venue map's
+# orientation, so a section left of the court centre has its central seats on
+# the right of its seat map. Seat numbers do not say this: 新莊 numbers grow
+# outward from the centre line, 和平 counts along each side (checked 2026-11-19).
+CONST_UTK_RWD_COURT_SITES = ("tix.ctbcsports.com/dea/", "tix.fubonbraves.com/")
+# A section whose centre lies within this fraction of the map width from the
+# map's middle counts as central: pick from the middle of its rows.
+CONST_UTK_RWD_COURT_CENTRE_BAND = 0.08
+# Wrong OCR reads are expected, but a wrong password must not lock the account.
+CONST_UTK_RWD_LOGIN_MAX_TRIES = 5
+CONST_UTK_RWD_LOGIN_RETRY_SEC = 3.0
+
+
+def get_utk_rwd_tenant(url_or_host):
+    """The CONST_UTK_RWD_TENANTS entry for a URL or a bare host, else None."""
+    text = (url_or_host or "").strip().lower()
+    host = urllib.parse.urlsplit(text).hostname if "//" in text else text.split(":")[0]
+    return CONST_UTK_RWD_TENANTS.get(host or "")
+
+
+def is_utk_rwd_url(url_or_host):
+    """True for a page (or host) of one of the 中職 UTK RWD ticketing sites."""
+    return get_utk_rwd_tenant(url_or_host) is not None
+
+
+def is_utk_rwd_court_url(url):
+    """True for a page of a basketball team's UTK RWD site (see CONST_UTK_RWD_COURT_SITES)."""
+    parts = urllib.parse.urlsplit((url or "").strip().lower())
+    location = f"{parts.hostname or ''}{parts.path}"
+    return any(location.startswith(site) for site in CONST_UTK_RWD_COURT_SITES)
+
+
+def normalize_utk_rwd_url(url):
+    """Rewrite an RWD URL into the kham .aspx layout, for page-type checks only.
+
+    https://tix.ctbcsports.com/BROTHERS/UTK0201_?PRODUCT_ID=X
+      -> https://tix.ctbcsports.com/application/utk02/utk0201_.aspx?PRODUCT_ID=X
+    so the kham checks ('utk0201_.aspx?product_id=', len(url.split('/')) == 6,
+    url.split('/')[5]) read RWD pages as they are. Never navigate to the
+    result: the RWD sites serve no such path. Other URLs come back untouched.
+    """
+    if not is_utk_rwd_url(url):
+        return url
+    parts = urllib.parse.urlsplit(url)
+    segments = [s for s in parts.path.split("/") if s]
+    page = segments[-1] if segments else ""
+    match = CONST_UTK_RWD_PAGE_PATTERN.fullmatch(page)
+    if match:
+        group = match.group(1)
+        name = f"utk{group}{match.group(2)}_"
+        if name != CONST_UTK_RWD_CART_PAGE:
+            name += match.group(3).lower()
+    elif not segments or (len(segments) == 1 and page.isalpha()):
+        # Site root or a bare virtual directory (/BROTHERS): both serve the home page.
+        group, name = "01", CONST_UTK_RWD_HOME_PAGE
+    else:
+        return url  # /PerformanceListControl, /Home/pic, legacy .aspx paths
+    # A '/' in the query (STARTDATE=2026/10/17) would shift the split('/') indexes.
+    query = parts.query.replace("/", "%2F")
+    normalized = f"{parts.scheme}://{parts.netloc}/application/utk{group}/{name}.aspx"
+    return normalized + (f"?{query}" if query else "")
+
+
+def parse_cookie_string(raw):
+    """Split a pasted cookie string ("a=1; b=2") into (name, value) pairs.
+
+    Takes a leading "Cookie:" and newlines between pairs; a value keeps any '='
+    it contains; a repeated name keeps its last value.
+    """
+    text = (raw or "").strip()
+    if text.lower().startswith("cookie:"):
+        text = text[len("cookie:"):]
+    pairs = {}
+    for chunk in re.split(r"[;\r\n]+", text):
+        name, sep, value = chunk.partition("=")
+        name = name.strip()
+        if sep and name:
+            pairs[name] = value.strip()
+    return list(pairs.items())
+
+
+def filter_utk_rwd_cookies(pairs, url):
+    """Keep the pairs named with the current site's cookie prefix only."""
+    tenant = get_utk_rwd_tenant(url)
+    if tenant is None:
+        return []
+    prefix = tenant["cookie_prefix"]
+    return [(name, value) for name, value in pairs if name.startswith(prefix)]
+
+
+def _pick_utk_rwd_amount_row(rows, config_dict, match_area_keyword=True):
+    """The UTK0202 ticket row to buy, or None when none fits.
+
+    rows: [{"key", "area", "type", "left"}] for the rows still on sale. Rows hit
+    by keyword_exclude, or with fewer seats left than ticket_number, drop out.
+    With match_area_keyword the area keywords are tried in order (space = AND)
+    and a miss falls back to area_auto_select.mode only if area_auto_fallback.
+    """
+    ticket_number = int(config_dict.get("ticket_number", 1))
+    candidates = []
+    for row in rows or []:
+        text = f"{row.get('area', '')} {row.get('type', '')}".strip()
+        if not row.get("key") or util.reset_row_text_if_match_keyword_exclude(config_dict, text):
+            continue
+        left = str(row.get("left", "")).strip()
+        if left.isdigit() and int(left) < ticket_number:
+            continue
+        candidates.append((row, util.format_keyword_string(text)))
+    if not candidates:
+        return None
+    area_select = config_dict.get("area_auto_select", {})
+    keyword = area_select.get("area_keyword", "").strip() if match_area_keyword else ""
+    if keyword:
+        for item in util.parse_keyword_string_to_array(keyword):
+            words = [util.format_keyword_string(w) for w in item.split(" ") if w]
+            for row, text in candidates:
+                if words and all(w in text for w in words):
+                    return row
+        if not config_dict.get("area_auto_fallback", False):
+            return None
+    mode = area_select.get("mode", CONST_FROM_TOP_TO_BOTTOM)
+    return util.get_target_item_from_matched_list([row for row, _ in candidates], mode)
+
+
+CONST_UTK_RWD_LOGIN_STATE_JS = '''
+    (() => (typeof _ul === 'undefined') ? null : String(_ul))()
+'''
+
+CONST_UTK_RWD_CLOSE_DIALOG_JS = '''
+    (() => {
+        const wraps = Array.from(document.querySelectorAll('div.ui-dialog'));
+        const open = wraps.find((w) => window.getComputedStyle(w).display !== 'none');
+        const btn = open ? open.querySelector('div.ui-dialog-buttonset > button.ui-button') : null;
+        if (btn) btn.click();
+        return !!btn;
+    })()
+'''
+
+CONST_UTK_RWD_LOGIN_OPEN_JS = '''
+    (() => {
+        const btn = document.querySelector('#userbutton');
+        if (!btn || !document.querySelector('#MASTER_ACCOUNT')) return false;
+        // The site's own "please log in" path: opens #popupuser and loads #master_chk_pic.
+        btn.click();
+        const img = document.querySelector('#master_chk_pic');
+        const refresh = document.querySelector('#master_chang_pic');
+        if (img && !img.getAttribute('src') && refresh) refresh.click();
+        return true;
+    })()
+'''
+
+CONST_UTK_RWD_LOGIN_REFRESH_CAPTCHA_JS = '''
+    (() => {
+        const refresh = document.querySelector('#master_chang_pic');
+        if (refresh) refresh.click();
+        return !!refresh;
+    })()
+'''
+
+CONST_UTK_RWD_LOGIN_CAPTCHA_JS = '''
+    (() => {
+        const img = document.querySelector('#master_chk_pic');
+        if (!img || !img.getAttribute('src') || !img.complete || !img.naturalWidth) return null;
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        canvas.getContext('2d').drawImage(img, 0, 0);
+        return canvas.toDataURL();
+    })()
+'''
+
+CONST_UTK_RWD_AMOUNT_ROWS_JS = '''
+    (() => Array.from(document.querySelectorAll('input.numbox[type="number"][id="AMOUNT"]')).map((input) => {
+        const key = input.getAttribute('key') || '';
+        const read = (suffix) => {
+            const el = document.getElementById(key + suffix);
+            return el ? el.value : '';
+        };
+        return { key: key, area: read('_PRICE_AREA_NAME'), type: read('_NAME'), left: read('_LAST_AMOUNT') };
+    }))()
+'''
+
+
+async def _utk_rwd_login_state(tab):
+    """'in' or 'out' from the page's _ul flag ('0' is a guest: the test the
+    site's own scripts use); None while the page has not defined it."""
+    try:
+        flag = await tab.evaluate(CONST_UTK_RWD_LOGIN_STATE_JS)
+    except Exception:
+        return None
+    if flag is None or not isinstance(flag, (str, int)):
+        return None
+    return "out" if str(flag) == "0" else "in"
+
+
+async def _utk_rwd_wait_for(tab, script, timeout):
+    """Poll a page condition; the RWD lists and maps arrive by XHR after load."""
+    for _ in range(max(1, int(timeout / 0.2))):
+        try:
+            if await tab.evaluate(script):
+                return True
+        except Exception:
+            pass
+        await tab.sleep(0.2)
+    return False
+
+
+def _utk_rwd_note_once(debug, key, message):
+    """Log a waiting-state message once instead of on every main-loop pass."""
+    notes = _state.setdefault("utk_rwd_notes", set())
+    if key not in notes:
+        notes.add(key)
+        debug.log(message)
+
+
+async def nodriver_utk_rwd_cookie_login(tab, config_dict, url):
+    """Issue #437: log in with accounts.cpbl_cookie on the current RWD site.
+
+    Only cookies named with this site's prefix are set, host-only on this host,
+    after deleting same-name cookies; the page reloads once and _ul tells whether
+    the session took. Logs carry cookie counts, never cookie values.
+    """
+    debug = util.create_debug_logger(config_dict)
+    raw = config_dict.get("accounts", {}).get("cpbl_cookie", "")
+    pairs = filter_utk_rwd_cookies(parse_cookie_string(raw), url)
+    host = urllib.parse.urlsplit(url).hostname
+    if not pairs:
+        debug.log(f"[CPBL COOKIE] 中職售票 Cookie has no cookie for {host}")
+        return False
+    site_url = f"https://{host}/"
+    try:
+        for name, value in pairs:
+            await tab.send(cdp.network.delete_cookies(name=name, url=site_url))
+            await tab.send(cdp.network.set_cookie(
+                name=name, value=value, url=site_url, path="/", secure=True,
+                http_only=True, same_site=cdp.network.CookieSameSite.LAX))
+        debug.log(f"[CPBL COOKIE] Set {len(pairs)} cookie(s) on {host}, reloading")
+        await tab.reload()
+    except Exception as exc:
+        debug.log(f"[CPBL COOKIE] Cookie injection failed: {type(exc).__name__}")
+        return False
+    # A read right after reload() can still see the old document.
+    await tab.sleep(1.0)
+    await _utk_rwd_wait_for(tab, CONST_UTK_RWD_LOGIN_STATE_JS, 4.0)
+    is_logged_in = await _utk_rwd_login_state(tab) == "in"
+    debug.log(f"[CPBL COOKIE] Logged in after cookie: {is_logged_in}")
+    return is_logged_in
+
+
+async def _utk_rwd_read_login_captcha(tab):
+    """The popup captcha as PNG bytes, once #master_chk_pic has loaded."""
+    for _ in range(10):
+        data_url = await tab.evaluate(CONST_UTK_RWD_LOGIN_CAPTCHA_JS)
+        if isinstance(data_url, str) and "," in data_url:
+            return base64.b64decode(data_url.split(",", 1)[1])
+        await tab.sleep(0.2)
+    return None
+
+
+async def nodriver_utk_rwd_login(tab, config_dict, ocr, account, password):
+    """Log in through the RWD popup: open it, OCR #master_chk_pic, then call
+    doMasterLogin(). Without OCR the popup is left filled for the user.
+    Returns True once the login was submitted."""
+    debug = util.create_debug_logger(config_dict)
+    await tab.evaluate(CONST_UTK_RWD_CLOSE_DIALOG_JS)  # a previous wrong-captcha reply
+    if not await tab.evaluate(CONST_UTK_RWD_LOGIN_OPEN_JS):
+        debug.log("[CPBL LOGIN] Login popup not found on this page")
+        return False
+    answer = ""
+    if ocr:
+        img_bytes = await _utk_rwd_read_login_captcha(tab)
+        try:
+            # The captcha is uppercase letters and digits; the builtin model
+            # answers in lowercase (issue #446).
+            answer = (ocr.classification(img_bytes) or "").strip().upper() if img_bytes else ""
+        except Exception as exc:
+            debug.log(f"[CPBL LOGIN] OCR failed: {exc}")
+        if len(answer) != 4:
+            debug.log(f"[CPBL LOGIN] Unusable captcha read '{answer}', retrying with a new image")
+            # LOGIN_OPEN_JS only loads an image while the popup has none, so ask
+            # for the next one here or the retry reads this same image again.
+            await tab.evaluate(CONST_UTK_RWD_LOGIN_REFRESH_CAPTCHA_JS)
+            return False
+    values = {"MASTER_ACCOUNT": account, "MASTER_PASSWORD": password}
+    if answer:
+        values["MASTER_CHK"] = answer
+    submitted = await tab.evaluate(f'''
+        (() => {{
+            const values = {json.dumps(values)};
+            for (const id of Object.keys(values)) {{
+                const el = document.getElementById(id);
+                if (!el) return false;
+                el.value = values[id];
+                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            }}
+            if (!{json.dumps(bool(answer))} || typeof doMasterLogin !== 'function') return false;
+            doMasterLogin();
+            return true;
+        }})()
+    ''')
+    # The account is a national ID or passport number: never log any part of it.
+    debug.log("[CPBL LOGIN] " + (
+        "submitted" if submitted is True else "filled; enter the captcha and log in by hand"))
+    return submitted is True
+
+
+async def nodriver_utk_rwd_ensure_login(tab, url, config_dict, ocr):
+    """Keep the RWD session logged in. True means: skip this page this pass.
+
+    Order (issue #437): accounts.cpbl_cookie once per site, then the popup with
+    accounts.cpbl_account, at most CONST_UTK_RWD_LOGIN_MAX_TRIES submissions
+    CONST_UTK_RWD_LOGIN_RETRY_SEC apart. A guest with nothing left to try may
+    still browse, but order pages wait for a manual login.
+    """
+    if await _utk_rwd_login_state(tab) != "out":
+        return False
+    debug = util.create_debug_logger(config_dict)
+    host = urllib.parse.urlsplit(url).hostname
+    accounts = config_dict.get("accounts", {})
+    cookie_hosts = _state.setdefault("utk_rwd_cookie_hosts", set())
+    if accounts.get("cpbl_cookie", "").strip() and host not in cookie_hosts:
+        cookie_hosts.add(host)
+        await nodriver_utk_rwd_cookie_login(tab, config_dict, url)
+        return True
+    account = accounts.get("cpbl_account", "").strip()
+    tries = _state.setdefault("utk_rwd_login_tries", {})
+    count, last = tries.get(host, (0, 0.0))
+    if account and count < CONST_UTK_RWD_LOGIN_MAX_TRIES:
+        if time.time() - last >= CONST_UTK_RWD_LOGIN_RETRY_SEC:
+            submitted = await nodriver_utk_rwd_login(
+                tab, config_dict, ocr, account, accounts.get("cpbl_password", "").strip())
+            # Without OCR the popup is the user's now: no refills over their typing.
+            count = count + 1 if submitted else (count if ocr else CONST_UTK_RWD_LOGIN_MAX_TRIES)
+            tries[host] = (count, time.time())
+        return True
+    if account:
+        _utk_rwd_note_once(debug, f"gave_up:{host}", "[CPBL LOGIN] Automatic login stopped; please log in by hand")
+    if any(page in url.lower() for page in CONST_UTK_RWD_ORDER_PAGES):
+        _utk_rwd_note_once(debug, f"guest:{host}", "[CPBL LOGIN] Order page needs a logged-in member; waiting for login")
+        return True
+    return False
+
+
+async def nodriver_utk_rwd_assign_ticket_number(tab, url, config_dict):
+    """RWD UTK0202: pick the ticket row and raise its count to ticket_number.
+
+    中信's date list links straight to a UTK0202 that lists every area of the
+    performance, each with its own #AMOUNT, so the area keyword is matched here
+    (area name + ticket type). A UTK0202 reached from an area click has its area
+    fixed already: there only keyword_exclude applies. Sold-out areas render no
+    #AMOUNT input, so they never become candidates.
+    """
+    debug = util.create_debug_logger(config_dict)
+    rows = await tab.evaluate(CONST_UTK_RWD_AMOUNT_ROWS_JS)
+    rows = rows if isinstance(rows, list) else []
+    match_area = "performance_price_area_id=" not in url.lower()
+    row = _pick_utk_rwd_amount_row(rows, config_dict, match_area)
+    if row is None:
+        debug.log(f"[CPBL AMOUNT] No ticket row fits ({len(rows)} on sale)")
+        return False
+    value = await tab.evaluate(f'''
+        (() => {{
+            const key = {json.dumps(row["key"])};
+            const target = {int(config_dict["ticket_number"])};
+            const input = Array.from(document.querySelectorAll('input.numbox[id="AMOUNT"]'))
+                .find((el) => el.getAttribute('key') === key);
+            if (!input) return null;
+            for (let n = parseInt(input.value) || 0; n < target; n++) {{
+                if (typeof opera1 === 'function') {{
+                    opera1(key, true);
+                }} else {{
+                    input.value = String(n + 1);
+                    input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                }}
+            }}
+            return input.value;
+        }})()
+    ''')
+    debug.log(f"[CPBL AMOUNT] {row.get('area', '')} {row.get('type', '')} -> {value}")
+    return str(value or "0").isdigit() and int(value or 0) > 0
 
 
 # ====================================================================================
@@ -76,7 +607,6 @@ _state = {}
 async def nodriver_kham_login(tab, account, password, ocr=None, config_dict=None):
     """
     Kham platform login with OCR captcha support
-    Reference: chrome_tixcraft.py kham_login (line 5492-5540)
     """
     ret = False
     debug = util.create_debug_logger(config_dict)
@@ -120,12 +650,23 @@ async def nodriver_kham_login(tab, account, password, ocr=None, config_dict=None
                 if len(password) > 0:
                     await el_pass.send_keys(password)
                     is_password_sent = True
+            else:
+                # A wrong captcha only swaps the image; the password stays,
+                # and the retry still has to press login.
+                is_password_sent = True
         except Exception as exc:
             debug.log("Input password fail:", exc)
 
+    # nodriver_kham_captcha() may have filled #CHK already this round; typing
+    # again would append to it. None: the field could not be read, so skip
+    # this round rather than guess.
+    captcha_value = await _kham_login_fresh_captcha_value(tab, debug)
+    if captcha_value is None:
+        return ret
+
     # Handle captcha with OCR
     is_captcha_sent = False
-    if is_password_sent and ocr:
+    if is_password_sent and ocr and len(captcha_value) == 0:
         try:
             debug.log("[KHAM LOGIN] Starting OCR captcha processing...")
 
@@ -178,38 +719,80 @@ async def nodriver_kham_login(tab, account, password, ocr=None, config_dict=None
                             await el_captcha.click()
                             await el_captcha.send_keys(ocr_answer)
                             is_captcha_sent = True
+                            captcha_value = ocr_answer
                             debug.log("[KHAM LOGIN] Captcha filled successfully")
                     except Exception as exc:
                         debug.log("[KHAM LOGIN] Fill captcha fail:", exc)
                 else:
                     debug.log(f"[KHAM LOGIN] Invalid captcha length: {len(ocr_answer)}, expected 4")
+                    # New image, or the next pass re-reads this one forever.
+                    await nodriver_kham_refresh_captcha(tab, config_dict)
             else:
                 debug.log("[KHAM LOGIN] OCR answer is None")
 
         except Exception as exc:
             debug.log("[KHAM LOGIN] Captcha processing exception:", exc)
 
-    # Click login button
-    if is_password_sent:
+    # Click login button: once per captcha image and answer, so a wrong answer
+    # is not re-sent every round while the page loads the next image.
+    if is_password_sent and len(captcha_value) == CONST_KHAM_LOGIN_CAPTCHA_LENGTH:
         try:
-            # Wait a bit for captcha to be filled
-            if is_captcha_sent:
-                await tab.sleep(0.3)
+            captcha_src = await tab.evaluate(CONST_KHAM_LOGIN_CAPTCHA_SRC_JS)
+            submit_key = (captcha_src, captcha_value)
+            if _state.get("kham_login_submitted") != submit_key:
+                # Wait a bit for captcha to be filled
+                if is_captcha_sent:
+                    await tab.sleep(0.3)
 
-            el_btn = await tab.query_selector('div.memberContent > p > a > button.red')
-            if el_btn:
-                await el_btn.click()
-                ret = True
-                debug.log("[KHAM LOGIN] Login button clicked")
+                el_btn = await tab.query_selector('div.memberContent > p > a > button.red')
+                if el_btn:
+                    await el_btn.click()
+                    _state["kham_login_submitted"] = submit_key
+                    ret = True
+                    debug.log("[KHAM LOGIN] Login button clicked")
         except Exception as exc:
             debug.log("Click login button fail:", exc)
 
     return ret
 
+
+async def _kham_login_captcha_value(tab):
+    """Stage 2: the text already in the login captcha field (#CHK), or None
+    when it could not be read."""
+    try:
+        value = await tab.evaluate(CONST_KHAM_LOGIN_CAPTCHA_VALUE_JS)
+    except Exception:
+        return None
+    value = (value or "").strip()
+    # The field may show its placeholder text as a value.
+    return "" if value == "驗證碼" else value
+
+
+async def _kham_login_fresh_captcha_value(tab, debug):
+    """Stage 2: the #CHK text to use for the image now shown, "" when the field
+    needs a new answer, None when the page could not be read (skip the round).
+
+    A wrong answer swaps the image but may keep the old text in #CHK. That
+    text was already rejected; with the new image it would form a new submit
+    key and go out again, so it is cleared for a fresh OCR read.
+    """
+    captcha_value = await _kham_login_captcha_value(tab)
+    submitted = _state.get("kham_login_submitted")
+    if not captcha_value or not submitted or submitted[1] != captcha_value:
+        return captcha_value
+    try:
+        if await tab.evaluate(CONST_KHAM_LOGIN_CAPTCHA_SRC_JS) == submitted[0]:
+            return captcha_value
+        await tab.evaluate(CONST_KHAM_LOGIN_CAPTCHA_CLEAR_JS)
+    except Exception as exc:
+        debug.log(f"[KHAM LOGIN] Stale captcha check failed: {exc}")
+        return None
+    debug.log("[KHAM LOGIN] Captcha image changed, cleared the rejected answer")
+    return ""
+
 async def nodriver_kham_go_buy_redirect(tab, domain_name):
     """
     Click the "Go Buy" button on product page
-    Reference: chrome_tixcraft.py kham_go_buy_redirect (line 8449-8461)
     """
     is_button_clicked = False
 
@@ -264,7 +847,6 @@ async def nodriver_kham_go_buy_redirect(tab, domain_name):
 async def nodriver_kham_check_realname_dialog(tab, config_dict):
     """
     Check and handle realname notification dialog
-    Reference: chrome_tixcraft.py kham_check_realname_dialog (line 9592-9621)
     """
     debug = util.create_debug_logger(config_dict)
     is_realname_dialog_found = False
@@ -326,7 +908,6 @@ async def nodriver_kham_check_realname_dialog(tab, config_dict):
 async def nodriver_kham_allow_not_adjacent_seat(tab, config_dict):
     """
     Check the "allow not adjacent seat" checkbox
-    Reference: chrome_tixcraft.py kham_allow_not_adjacent_seat (line 9623-9642)
     """
     debug = util.create_debug_logger(config_dict)
 
@@ -340,42 +921,238 @@ async def nodriver_kham_allow_not_adjacent_seat(tab, config_dict):
 
     return is_finish_checkbox_click
 
-async def nodriver_kham_switch_to_auto_seat(tab):
+async def _kham_read_seat_mode(tab):
+    """Seat mode the area page will use: none / loading / auto / manual.
+
+    Send() reads the page global buyC (1 = self-pick seat map UTK0205), not the
+    button class. buyC is only set by the buttons' onclick; the page's jQuery
+    ready handler clicks 自行選位 (buyC=1), and some events click 電腦配位 back
+    100 ms later (live 2026-12-05, #458). Unset buyC routes to 電腦配位.
     """
-    Switch to auto seat selection mode
-    Reference: chrome_tixcraft.py kham_switch_to_auto_seat (line 9230-9266)
+    try:
+        return await tab.evaluate(CONST_KHAM_SEAT_MODE_JS)
+    except Exception:
+        return None
+
+
+def kham_vip_field_kind(label):
+    """Which setting answers the presale box: 'code', 'card' or None (#456).
+
+    Serial wording is checked first, as TicketPlus does, so "會員卡號" or
+    "信用卡優惠序號" is a code and not a card prefix. Unknown wording ("帳號")
+    is left to the user rather than spending the one submission. Generic
+    words (認證/通關/代號) rank below the card words.
     """
-    is_switch_to_auto_seat = False
+    text = re.sub(r"\s+", "", label or "")
+    if any(kw in text for kw in CONST_KHAM_VIP_CODE_KEYWORDS):
+        return "code"
+    if any(kw in text for kw in CONST_KHAM_VIP_CARD_KEYWORDS):
+        return "card"
+    if any(kw in text for kw in CONST_KHAM_VIP_WEAK_CODE_KEYWORDS):
+        return "code"
+    return None
+
+
+def kham_vip_answer(config_dict, label):
+    """Value for the presale box, or "" to leave it to the user (#456)."""
+    kind = kham_vip_field_kind(label)
+    if kind == "code":
+        return config_dict.get("advanced", {}).get("discount_code", "").strip()
+    if kind == "card":
+        match = CONST_KHAM_VIP_CARD_LENGTH_RE.search(label or "")
+        length = CONST_KHAM_VIP_CARD_DIGITS[match.group(1)] if match else 0
+        return get_card_prefix(config_dict, length)
+    return ""
+
+
+async def nodriver_kham_vip_auto_fill(tab, config_dict):
+    """Stage 8 for the presale box after 立即訂購 (mechanism 19, #456).
+
+    Returns True while the box is open: the caller must not click 立即訂購
+    again, since VipSellCheck() clears #ID1/#ID2 every time it runs. Each
+    label/value pair is sent once until the page is left, so a rejected code
+    does not loop; a send that fails is retried up to
+    CONST_KHAM_VIP_SEND_MAX_TRIES times. A two-field box or a missing setting
+    waits for the user.
+    """
+    debug = util.create_debug_logger(config_dict)
+    try:
+        popup = await tab.evaluate(CONST_KHAM_VIP_POPUP_JS)
+    except Exception as exc:
+        debug.log(f"[KHAM VIP] Popup check failed: {exc}")
+        return False
+    if not isinstance(popup, dict) or not popup.get("open"):
+        return False
+
+    label = popup.get("label", "")
+    value = "" if popup.get("twoField") else kham_vip_answer(config_dict, label)
+    sent = _state.setdefault("vip_sent", set())
+    failures = _state.setdefault("vip_send_failures", {})
+    key = (label, value)
+    # A failed try may have filled #ID1 before it broke, so hasValue only
+    # stops a first try (that text is the user's).
+    typed = popup.get("hasValue") and not failures.get(key)
+    if (not value or key in sent or typed
+            or failures.get(key, 0) >= CONST_KHAM_VIP_SEND_MAX_TRIES):
+        if _state.get("vip_waiting_label") != label:
+            _state["vip_waiting_label"] = label
+            debug.log(f"[KHAM VIP] Presale box '{label}' left for manual input")
+        return True
 
     try:
-        # Check if auto seat radio button exists
-        btn_switch_result = await tab.evaluate('''
-            (function() {
-                const btn = document.querySelector('#BUY_TYPE_2');
-                if (!btn) return { exists: false };
+        is_sent = await tab.evaluate(_kham_vip_submit_js(value))
+    except Exception as exc:
+        debug.log(f"[KHAM VIP] Submit failed: {exc}")
+        is_sent = False
+    if is_sent is True:
+        sent.add(key)
+        debug.log(f"[KHAM VIP] Presale box '{label}' filled ({len(value)} chars) and submitted")
+        return True
+    failures[key] = failures.get(key, 0) + 1
+    debug.log(f"[KHAM VIP] Presale box '{label}' not submitted "
+              f"(try {failures[key]}/{CONST_KHAM_VIP_SEND_MAX_TRIES})")
+    return True
 
-                const buttonClass = btn.getAttribute('class') || '';
-                return {
-                    exists: true,
-                    isActive: buttonClass === 'red',
-                    button: btn
-                };
-            })();
-        ''')
 
-        if btn_switch_result and btn_switch_result.get('exists'):
-            if btn_switch_result.get('isActive'):
-                is_switch_to_auto_seat = True
-            else:
-                # Click to switch to auto seat
+def _kham_vip_submit_js(value):
+    """Fill #ID1 and press the box's 送出 (which calls DoVIPLogin)."""
+    return f'''
+        (function() {{
+            {CONST_NATIVE_INPUT_SETTER_JS}
+            {CONST_KHAM_VIP_POPUP_FIND_JS}
+            const popup = findVipPopup();
+            const input = popup && popup.querySelector('#ID1');
+            const btn = popup && popup.querySelector('button[onclick*="DoVIPLogin"]');
+            if (!input || !btn) return false;
+            setNativeInputValue(input, {json.dumps(value)});
+            btn.click();
+            return true;
+        }})()
+    '''
+
+
+async def _kham_refresh_area_counts(tab, config_dict):
+    """Stage 3: press 更新票數 instead of reloading the area page (#457).
+
+    refreshArea() re-fetches the rows by AJAX (DO_REFRESH_AREA) and rebuilds
+    #salesTable; it sets the page's isClick until the reply arrives. Simple
+    Wait order (Doc 13): wait the reload interval, then refresh. Returns False
+    when the page has no such button or the refresh did not finish, so the
+    caller falls back to a full reload.
+    """
+    debug = util.create_debug_logger(config_dict)
+    try:
+        if not await tab.evaluate(CONST_KHAM_REFRESH_AREA_READY_JS):
+            return False
+    except Exception:
+        return False
+
+    reload_interval = util.get_reload_interval(config_dict)
+    if await asyncio_sleep_with_pause_check(max(reload_interval, CONST_KHAM_RELOAD_SETTLE), config_dict):
+        return True
+    try:
+        btn = await tab.query_selector(CONST_KHAM_REFRESH_AREA_SELECTOR)
+        if not btn:
+            return False
+        await btn.click()
+    except Exception as exc:
+        debug.log(f"[KHAM AREA] 更新票數 click failed: {exc}")
+        return False
+
+    deadline = time.time() + CONST_KHAM_REFRESH_AREA_TIMEOUT
+    while time.time() < deadline:
+        await asyncio.sleep(CONST_KHAM_SEAT_MODE_POLL)
+        try:
+            if await tab.evaluate("(() => typeof isClick !== 'undefined' && !isClick)()"):
+                debug.log("[KHAM AREA] Area counts refreshed via 更新票數")
+                return True
+        except Exception:
+            break
+    # refreshArea() leaves isClick set when its request fails, which blocks
+    # the button for good; a full reload resets the page.
+    debug.log("[KHAM AREA] 更新票數 did not finish, falling back to reload")
+    return False
+
+
+def kham_should_dismiss_alert(dialog_type, message):
+    """True for a native alert() the bot may close by itself (#452).
+
+    Only plain alerts saying the area or seats are gone: closing one takes the
+    single OK button, and the flow then re-picks. A confirm() or any other
+    wording (checkout, payment, account) is left on screen for the user.
+    """
+    if str(dialog_type).lower() not in ("alert", "dialogtype.alert"):
+        return False
+    return any(kw in (message or "") for kw in CONST_KHAM_SOLD_OUT_ALERT_KEYWORDS)
+
+
+async def _kham_register_alert_handler(tab, config_dict):
+    """Stage 3: close kham's native sold-out alerts so the loop keeps going (#452).
+
+    A native alert blocks the page's JavaScript, so every later evaluate on
+    the tab waits and the bot looks frozen. Registered once per tab; never
+    removed, since tab.remove_handlers() drops every dialog handler at once.
+    """
+    if _state.get("alert_handler_tab") is tab:
+        return
+    debug = util.create_debug_logger(config_dict)
+
+    async def handle_kham_alert(event):
+        if os.path.exists(util.get_instance_state_path(CONST_MAXBOT_INT28_FILE)):
+            return
+        dialog_type = getattr(event.type_, "value", event.type_)
+        if not kham_should_dismiss_alert(dialog_type, event.message):
+            debug.log(f"[KHAM ALERT] Left for the user: '{event.message}'")
+            return
+        try:
+            await tab.send(cdp.page.handle_java_script_dialog(accept=True))
+            debug.log(f"[KHAM ALERT] Sold-out alert closed: '{event.message}'")
+        except Exception as exc:
+            # -32602: already closed by the user or another handler.
+            if "-32602" not in str(exc) and "No dialog is showing" not in str(exc):
+                debug.log(f"[KHAM ALERT] Close failed: {exc}")
+
+    try:
+        tab.add_handler(cdp.page.JavascriptDialogOpening, handle_kham_alert)
+        _state["alert_handler_tab"] = tab
+    except Exception as exc:
+        debug.log(f"[KHAM ALERT] [DEGRADED] Handler not registered: {exc}")
+
+
+async def nodriver_kham_switch_to_auto_seat(tab, config_dict=None):
+    """Stage 5: make the area click go to 電腦配位 (#458).
+
+    Returns True once the page will route an area click to 電腦配位 (or it has
+    no seat-mode buttons), False when that is not confirmed in time; the caller
+    then skips this round's area click instead of landing on the seat map.
+    """
+    debug = util.create_debug_logger(config_dict or {})
+    deadline = time.time() + CONST_KHAM_SEAT_MODE_TIMEOUT
+    clicks = 0
+    while True:
+        mode = await _kham_read_seat_mode(tab)
+        if mode in ('none', 'auto'):
+            # Logged only when this call switched it: the area page is not
+            # reloaded between 更新票數 rounds, so 'auto' repeats every round.
+            if clicks:
+                debug.log(f"[KHAM SEAT MODE] Switched 自行選位 -> 電腦配位 ({clicks} click(s))")
+            return True
+        if mode == 'manual':
+            # Stage 5: click 電腦配位; its onclick sets buyC=2.
+            try:
                 el_btn = await tab.query_selector('#BUY_TYPE_2')
                 if el_btn:
                     await el_btn.click()
-                    is_switch_to_auto_seat = True
-    except Exception as exc:
-        pass
-
-    return is_switch_to_auto_seat
+                    clicks += 1
+            except Exception as exc:
+                debug.log(f"[KHAM SEAT MODE] Switch click failed: {exc}")
+        # 'loading': the ready handler has not set buyC yet and will reset it
+        # to 1, so a click now would be undone; wait for it instead.
+        if time.time() >= deadline:
+            debug.log(f"[KHAM SEAT MODE] Auto seat not confirmed (mode={mode}), skip area click this round")
+            return False
+        if await asyncio_sleep_with_pause_check(CONST_KHAM_SEAT_MODE_POLL, config_dict):
+            return False
 
 async def _handle_post_submit_dialog(tab, config_dict):
     """
@@ -386,20 +1163,30 @@ async def _handle_post_submit_dialog(tab, config_dict):
     - none: no dialog appeared within timeout
     """
     debug = util.create_debug_logger(config_dict)
-    SUCCESS_KEYWORDS = ["加入購物車"]
 
     for i in range(10):  # 10 * 0.5s = 5s
         await tab.sleep(0.5)
         try:
             dialog_text = await tab.evaluate('''
                 (function() {
-                    var el = document.querySelector('div.ui-dialog > div#dialog-message.ui-dialog-content');
+                    // Only a VISIBLE dialog counts. jQuery UI keeps the wrapper
+                    // in the DOM after close, with the previous message still
+                    // inside it, so an existence check reads the last round's
+                    // text and classifies a fresh submit on a stale reply.
+                    // Verified 2026-09-21 on kham UTK0205: after clicking Ok the
+                    // wrapper stays with display:none and #dialog-message still
+                    // holds the old message.
+                    var wrap = document.querySelector('div.ui-dialog');
+                    if (!wrap || window.getComputedStyle(wrap).display === 'none') {
+                        return null;
+                    }
+                    var el = wrap.querySelector('div#dialog-message.ui-dialog-content');
                     return el ? el.textContent : null;
                 })();
             ''')
 
             if dialog_text is not None:
-                is_success = any(kw in dialog_text for kw in SUCCESS_KEYWORDS)
+                is_success = _is_cart_success_message(dialog_text)
 
                 el_btn = await tab.query_selector('div.ui-dialog-buttonset > button.ui-button')
                 if el_btn:
@@ -423,7 +1210,6 @@ async def _handle_post_submit_dialog(tab, config_dict):
 async def nodriver_kham_check_captcha_text_error(tab, config_dict):
     """
     Check captcha error message dialog
-    Reference: chrome_tixcraft.py kham_check_captcha_text_error (line 9565-9590)
     """
     debug = util.create_debug_logger(config_dict)
     is_reset_password_text = False
@@ -456,7 +1242,6 @@ async def nodriver_kham_check_captcha_text_error(tab, config_dict):
 async def nodriver_kham_product(tab, domain_name, config_dict):
     """
     Product page processing - call date auto select
-    Reference: chrome_tixcraft.py kham_product (line 8646-8660)
     """
     debug = util.create_debug_logger(config_dict)
 
@@ -476,7 +1261,6 @@ async def nodriver_kham_product(tab, domain_name, config_dict):
 async def nodriver_kham_date_auto_select(tab, domain_name, config_dict):
     """
     Date auto selection with keyword matching and mode fallback
-    Reference: chrome_tixcraft.py hkam_date_auto_select (line 8463-8644)
     Supports: kham.com.tw, ticket.com.tw, udnfunlife.com
     """
     debug = util.create_debug_logger(config_dict)
@@ -500,10 +1284,15 @@ async def nodriver_kham_date_auto_select(tab, domain_name, config_dict):
         selector = "div.description > table.table.table-striped.itable > tbody > tr"
     elif 'udnfunlife.com' in domain_name:
         selector = "div.yd_session-block"
+    is_rwd = is_utk_rwd_url(domain_name)
+    selectors = CONST_UTK_RWD_DATE_ROW_SELECTORS if is_rwd else (selector,)
 
     area_list = None
     try:
-        area_list = await tab.query_selector_all(selector)
+        for each_selector in selectors:
+            area_list = await tab.query_selector_all(each_selector)
+            if area_list:
+                break
     except Exception as exc:
         debug.log(f"query_selector_all error: {exc}")
 
@@ -530,6 +1319,14 @@ async def nodriver_kham_date_auto_select(tab, domain_name, config_dict):
                 if '尚未開賣' not in row_html:
                     continue
 
+            # RWD rows: 購買 opens the area page via location.href; the other
+            # button kind, VipSellCheck(), is a member pre-sale (out of scope).
+            if is_rwd:
+                if 'location.href' in row_html:
+                    formated_area_list.append(row)
+                    formated_area_list_text.append(row_text)
+                continue
+
             # Filter: check if button exists (for kham/ticket)
             if 'udnfunlife' not in domain_name:
                 if '<button' in row_html:
@@ -546,7 +1343,6 @@ async def nodriver_kham_date_auto_select(tab, domain_name, config_dict):
                     continue
 
             # Filter: check price availability (for kham/ticket)
-            # Reference: chrome_tixcraft.py line 8558-8568
             if 'udnfunlife' not in domain_name:
                 if '<td' in row_html:
                     disabled_marker = '<del>' if 'ticket.com' in domain_name else '"lightblue"'
@@ -704,7 +1500,13 @@ async def nodriver_kham_date_auto_select(tab, domain_name, config_dict):
                     button_selector = 'div.goNext'
 
                 btn = await target_row.query_selector(button_selector)
-                if btn:
+                if btn and is_rwd:
+                    # The full RWD list sits in a hidden popup, where
+                    # Element.click() finds no position; the onclick runs anyway.
+                    await btn.apply('(el) => el.click()')
+                    is_date_assign_by_bot = True
+                    debug.log("Date buy button clicked successfully")
+                elif btn:
                     await btn.click()
                     is_date_assign_by_bot = True
                     debug.log("Date buy button clicked successfully")
@@ -722,7 +1524,7 @@ async def nodriver_kham_date_auto_select(tab, domain_name, config_dict):
                         debug.log("Date list empty, will auto reload after delay...")
 
                 # Wait before reload (use config interval)
-                reload_interval = config_dict["advanced"].get("auto_reload_page_interval", 0.0)
+                reload_interval = util.get_reload_interval(config_dict)
                 if reload_interval > 0:
                     await tab.sleep(reload_interval)
                 else:
@@ -740,7 +1542,6 @@ async def nodriver_kham_date_auto_select(tab, domain_name, config_dict):
 async def nodriver_kham_keyin_captcha_code(tab, answer="", auto_submit=False):
     """
     Input captcha code manually or auto-submit
-    Reference: chrome_tixcraft.py kham_keyin_captcha_code (line 9359-9424)
     """
     is_verifyCode_editing = False
 
@@ -849,10 +1650,13 @@ async def nodriver_kham_keyin_captcha_code(tab, answer="", auto_submit=False):
 
     return is_verifyCode_editing
 
-async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_keyword_item):
+async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_keyword_item,
+                                         allow_fallback=True):
     """
     Area/ticket type auto selection with table and dropdown support
-    Reference: chrome_tixcraft.py kham_area_auto_select (line 8662-8925)
+
+    allow_fallback=False keeps a missed keyword from falling back to any row,
+    so a caller trying several keywords can defer the fallback to the last one.
     """
     # 函數開始時檢查暫停
     if await check_and_handle_pause(config_dict):
@@ -862,11 +1666,14 @@ async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_key
     auto_select_mode = config_dict["area_auto_select"]["mode"]
 
     # Feature 003: Safe access for conditional fallback switch
-    area_auto_fallback = config_dict.get('area_auto_fallback', False)
+    area_auto_fallback = config_dict.get('area_auto_fallback', False) and allow_fallback
+    # Fallback is on in settings but held for a later keyword: a miss here just
+    # moves on to the next keyword, with no reload.
+    fallback_deferred = config_dict.get('area_auto_fallback', False) and not allow_fallback
 
-    # NOTE: area_keyword_item is already a SINGLE keyword string from upper layer JSON parsing (line 13180)
-    # Upper layer at line 13180: area_keyword_array = json.loads("[" + area_keyword + "]")
-    # Then loops through and passes each keyword individually to this function (line 13185-13187)
+    # NOTE: area_keyword_item is already a SINGLE keyword string: the caller
+    # nodriver_kham_performance splits area_keyword with util.parse_keyword_string_to_array
+    # and passes each keyword individually to this function.
     # Therefore, we should NOT split by comma again here - just clean the quotes
     if area_keyword_item and len(area_keyword_item) > 0:
         try:
@@ -973,6 +1780,9 @@ async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_key
                         debug.log(f"[KHAM AREA FALLBACK] area_auto_fallback=true, triggering auto fallback (dropdown)")
                         debug.log(f"[KHAM AREA FALLBACK] Selecting from {len(available_options)} available options using mode='{auto_select_mode}'")
                         matched_options = available_options
+                    elif fallback_deferred:
+                        debug.log(f"[KHAM AREA FALLBACK] No match for '{area_keyword_item}', fallback deferred to the last keyword (dropdown)")
+                        return False, False, False
                     else:
                         # Fallback disabled - strict mode (no selection, will reload)
                         debug.log(f"[KHAM AREA FALLBACK] area_auto_fallback=false, fallback is disabled (dropdown)")
@@ -985,7 +1795,8 @@ async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_key
 
             # Select target option by simulating user interaction
             if matched_options:
-                target_option = matched_options[0]  # Take first match
+                # Honour area_auto_select.mode, as the table branch does.
+                target_option = util.get_target_item_from_matched_list(matched_options, auto_select_mode)
                 target_value = target_option['value']
                 target_text = target_option['text']
 
@@ -1082,7 +1893,6 @@ async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_key
 
     else:
         # Handle table mode - use DOM element operations (similar to date_auto_select)
-        # Reference: chrome_tixcraft.py kham_area_auto_select (line 8781-8925)
 
         # Determine selector
         selector = "table#salesTable > tbody > tr[class='status_tr']"
@@ -1092,6 +1902,9 @@ async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_key
             # UDN UTK0204: table.status > tr.status_tr (verified via MCP)
             # Soldout items have class="status_tr Soldout"
             selector = "table.status > tbody > tr.status_tr"
+        elif is_utk_rwd_url(domain_name):
+            # Columns by data-title (票區/票價/空位); a sold-out row reads 售完
+            selector = CONST_UTK_RWD_AREA_ROW_SELECTOR
 
         # Get all area rows using query_selector_all
         area_list = None
@@ -1155,12 +1968,9 @@ async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_key
             for i, row_text in enumerate(filtered_rows_text):
                 if 'udnfunlife' not in domain_name:
                     if ticket_number > 1:
-                        # Check remaining tickets from last character
-                        maybe_count = row_text[-1:] if row_text else ''
-                        if maybe_count.isdigit():
-                            available_count = int(maybe_count)
-                            if available_count < ticket_number:
-                                continue
+                        remaining = _parse_remaining_seats(row_text)
+                        if remaining is not None and remaining < ticket_number:
+                            continue
                 final_rows.append(filtered_rows[i])
                 final_rows_text.append(row_text)
 
@@ -1210,6 +2020,9 @@ async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_key
                         debug.log(f"[KHAM AREA FALLBACK] area_auto_fallback=true, triggering auto fallback (table)")
                         debug.log(f"[KHAM AREA FALLBACK] Selecting from {len(final_rows)} available rows using mode='{auto_select_mode}'")
                         matched_blocks = final_rows
+                    elif fallback_deferred:
+                        debug.log(f"[KHAM AREA FALLBACK] No match for '{area_keyword_item}', fallback deferred to the last keyword (table)")
+                        return False, False, False
                     else:
                         # Fallback disabled - strict mode (no selection, will reload)
                         debug.log(f"[KHAM AREA FALLBACK] area_auto_fallback=false, fallback is disabled (table)")
@@ -1230,7 +2043,7 @@ async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_key
                 debug.log(f"No target area row selected from {len(matched_blocks) if matched_blocks else 0} matched blocks")
 
         if target_row:
-            # Click target row directly (like Chrome version line 8891)
+            # Click target row directly
             # For Kham, the entire row is clickable
             try:
                 debug.log(f"Clicking target area row...")
@@ -1244,10 +2057,39 @@ async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_key
 
     return is_need_refresh, is_price_assign_by_bot, is_keyword_matched
 
+CONST_KHAM_CAPTCHA_REFRESH_JS = '''
+    (() => {
+        const img = document.querySelector('#chk_pic');
+        if (!img) return 'no_image';
+        // RWD pages ship a captcha widget with its own refresh (and loading mask).
+        if (typeof $ === 'function' && typeof $(img).captchaInstance === 'function') {
+            try { $(img).captchaInstance().refresh(); return 'widget'; } catch (e) {}
+        }
+        // Rebuild from the page's own URL: the TYPE must stay exactly as served
+        // (e.g. UTK0201_001), which a truncated model name would not.
+        const base = img.getAttribute('data-captcha-url') || img.src.split('&ts=')[0];
+        img.src = base + (base.indexOf('?') >= 0 ? '&' : '?') + 'ts=' + Date.now();
+        return 'src';
+    })()
+'''
+
+
+async def nodriver_kham_refresh_captcha(tab, config_dict):
+    """Ask the page for a new captcha image; returns how it was refreshed."""
+    debug = util.create_debug_logger(config_dict)
+    try:
+        method = await tab.evaluate(CONST_KHAM_CAPTCHA_REFRESH_JS)
+        debug.log(f"[KHAM OCR] Captcha refreshed via {method}")
+        await tab.sleep(0.3)
+        return method
+    except Exception as exc:
+        debug.log(f"[KHAM OCR] Captcha refresh failed: {exc}")
+        return None
+
+
 async def nodriver_kham_auto_ocr(tab, config_dict, ocr, away_from_keyboard_enable, previous_answer, model_name):
     """
     Auto OCR captcha recognition
-    Reference: chrome_tixcraft.py kham_auto_ocr (line 9426-9530)
     """
     debug = util.create_debug_logger(config_dict)
 
@@ -1280,6 +2122,9 @@ async def nodriver_kham_auto_ocr(tab, config_dict, ocr, away_from_keyboard_enabl
 
     if ocr_answer:
         ocr_answer = ocr_answer.strip()
+        if is_utk_rwd_url(tab.target.url):
+            # UTK RWD captcha is uppercase; the builtin model answers in lowercase (issue #446).
+            ocr_answer = ocr_answer.upper()
         debug.log(f"[KHAM OCR] OCR answer: {ocr_answer}")
 
         if len(ocr_answer) == 4:
@@ -1287,27 +2132,16 @@ async def nodriver_kham_auto_ocr(tab, config_dict, ocr, away_from_keyboard_enabl
             previous_answer = ocr_answer  # Update previous_answer to mark as sent
             who_care_var = await nodriver_kham_keyin_captcha_code(tab, answer=ocr_answer, auto_submit=away_from_keyboard_enable)
         else:
-            # Invalid length - retry
+            # Invalid length: ask for a new image either way. Without it the
+            # next pass re-reads the same image and gets the same wrong answer
+            # forever (seen on UTK0201_001, a 5-char read of a 4-char captcha).
+            await nodriver_kham_refresh_captcha(tab, config_dict)
             if not away_from_keyboard_enable:
                 await nodriver_kham_keyin_captcha_code(tab, "")
             else:
                 is_need_redo_ocr = True
                 if previous_answer != ocr_answer:
                     previous_answer = ocr_answer
-                    debug.log("[KHAM OCR] Click captcha to refresh")
-                    # Refresh captcha image
-                    try:
-                        await tab.evaluate(f'''
-                            (function() {{
-                                const img = document.querySelector('#chk_pic');
-                                if (img) {{
-                                    img.src = '/pic.aspx?TYPE={model_name}&ts=' + new Date().getTime();
-                                }}
-                            }})();
-                        ''')
-                        await tab.sleep(0.3)
-                    except:
-                        pass
     else:
         debug.log(f"[KHAM OCR] OCR answer is None, previous_answer: {previous_answer}")
         if previous_answer is None:
@@ -1320,7 +2154,6 @@ async def nodriver_kham_auto_ocr(tab, config_dict, ocr, away_from_keyboard_enabl
 async def nodriver_kham_captcha(tab, config_dict, ocr, model_name):
     """
     Captcha main control with retry logic
-    Reference: chrome_tixcraft.py kham_captcha (line 9532-9563)
     """
     # 函數開始時檢查暫停
     if await check_and_handle_pause(config_dict):
@@ -1364,7 +2197,6 @@ async def nodriver_kham_captcha(tab, config_dict, ocr, model_name):
 async def nodriver_kham_performance(tab, config_dict, ocr, domain_name, model_name):
     """
     Performance page processing - integrate area selection, captcha, and ticket number
-    Reference: chrome_tixcraft.py kham_performance (line 9307-9356)
     """
     debug = util.create_debug_logger(config_dict)
 
@@ -1377,18 +2209,26 @@ async def nodriver_kham_performance(tab, config_dict, ocr, domain_name, model_na
 
     is_need_refresh = False
 
+    # Record the URL before area selection. Clicking a kham/ticket area row fires
+    # top.location.href to the next page, and we use this baseline below to detect
+    # that navigation.
+    pre_select_url = tab.target.url
+
     if len(area_keyword) > 0:
         # Parse JSON array keyword
         area_keyword_array = util.parse_keyword_string_to_array(area_keyword)
 
         # Feature 003: Enhanced fallback logic with early return
         for keyword_index, area_keyword_item in enumerate(area_keyword_array):
-            is_need_refresh, is_price_assign_by_bot, is_keyword_matched = await nodriver_kham_area_auto_select(
-                tab, domain_name, config_dict, area_keyword_item
-            )
-
-            # Check if this is the last keyword
             is_last_keyword = (keyword_index == len(area_keyword_array) - 1)
+
+            # Fallback only on the last keyword: a fallback clicks a row and
+            # the loop stops (Case 3), so allowing it earlier would pick any
+            # area before the later keywords were ever tried.
+            is_need_refresh, is_price_assign_by_bot, is_keyword_matched = await nodriver_kham_area_auto_select(
+                tab, domain_name, config_dict, area_keyword_item,
+                allow_fallback=is_last_keyword
+            )
 
             # Case 1: True keyword match - stop trying
             if is_keyword_matched:
@@ -1406,14 +2246,17 @@ async def nodriver_kham_performance(tab, config_dict, ocr, domain_name, model_na
                     break
                 else:
                     # Not last keyword - continue trying
-                    debug.log(f"[KHAM PERFORMANCE] Keyword #{keyword_index + 1} failed (strict mode), trying next...")
+                    debug.log(f"[KHAM PERFORMANCE] Keyword #{keyword_index + 1} not matched, trying next...")
                     continue
 
-            # Case 3: Fallback selection - continue trying next keyword
+            # Case 3: Fallback selection - the row is clicked and the page is
+            # navigating, so stop: later keywords would read the torn-down DOM
+            # as zero rows and trigger a reload of a page already left.
             # is_price_assign_by_bot=True, is_keyword_matched=False
             if is_price_assign_by_bot and not is_keyword_matched:
-                debug.log(f"[KHAM PERFORMANCE] Fallback selection, trying next keyword...")
-                # Continue to next keyword
+                debug.log(f"[KHAM PERFORMANCE] Fallback selection for "
+                          f"'{area_keyword_item}', stopping")
+                break
 
             # Case 4: Refresh needed - continue trying next keyword
             # is_need_refresh=True (other scenarios)
@@ -1428,13 +2271,42 @@ async def nodriver_kham_performance(tab, config_dict, ocr, domain_name, model_na
 
     if is_need_refresh:
         debug.log("is_need_refresh:", is_need_refresh)
+        # #457: refresh the counts in place when the page offers 更新票數.
+        if await _kham_refresh_area_counts(tab, config_dict):
+            return is_price_assign_by_bot, False
+        # Stage 5: area sold out / keyword not matched -> reload and retry.
         try:
             await tab.reload()
-        except:
-            pass
+        except Exception as exc:
+            debug.log("Area reload exception:", exc)
+        # Wait AFTER the reload: a DOM read before the new document parses sees
+        # zero area rows and reloads forever. The same wait throttles the refresh
+        # rate (#322); the settle floor applies even when the interval is 0.
+        reload_interval = util.get_reload_interval(config_dict)
+        await tab.sleep(max(reload_interval, CONST_KHAM_RELOAD_SETTLE))
+        # The page is reloading and the current DOM is stale, so skip the
+        # captcha/submit attempt this round. Returning is_captcha_sent=False
+        # makes the caller skip the add-to-cart submit (avoids the wasted
+        # OCR + "Add shopping cart button not found" churn on a sold-out page).
+        return is_price_assign_by_bot, False
 
-    # udn uses reCaptcha, skip for now
-    if 'udnfunlife' not in domain_name:
+    # Stage 5: for kham/ticket, clicking an area row fires top.location.href to
+    # UTK0205 (seat map) or UTK0202 (ticket-number page). When that navigation
+    # happens, hand off to the main loop's dedicated handler instead of running
+    # captcha + add-to-cart here -- submitting before seat selection raises a
+    # "please choose a seat" error and wastes an OCR + submit + retry round.
+    # UDN keeps its seat map on the same UTK0204 page (no navigation) and skips
+    # captcha entirely, so it is excluded and its flow stays unchanged.
+    if is_price_assign_by_bot and 'udnfunlife' not in domain_name:
+        for _ in range(6):  # up to ~3s; exits as soon as the navigation is seen
+            if tab.target.url != pre_select_url:
+                debug.log("[KHAM PERFORMANCE] Area click navigated to next page; handing off to main loop")
+                return is_price_assign_by_bot, False
+            await tab.sleep(0.5)
+
+    # udn uses reCaptcha, skip for now. An RWD area page has no order captcha
+    # (it sits on the seat/amount page); its #MASTER_CHK belongs to the login popup.
+    if 'udnfunlife' not in domain_name and not is_utk_rwd_url(domain_name):
         is_captcha_sent = await nodriver_kham_captcha(tab, config_dict, ocr, model_name)
 
     return is_price_assign_by_bot, is_captcha_sent
@@ -1442,7 +2314,6 @@ async def nodriver_kham_performance(tab, config_dict, ocr, domain_name, model_na
 async def nodriver_kham_main(tab, url, config_dict, ocr):
     """
     Main control flow for Kham platform with URL routing
-    Reference: chrome_tixcraft.py kham_main (line 9644-9900)
     """
     # 函數開始時檢查暫停
     if await check_and_handle_pause(config_dict):
@@ -1454,9 +2325,18 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
             "shown_checkout_message": False,
             "udn_quick_buy_submitted": False,
         })
+    await _kham_register_alert_handler(tab, config_dict)
 
+    # 中職 RWD sites: every page-type check below reads the kham-layout URL;
+    # raw_url stays the address to show or open.
+    raw_url = url
+    is_rwd = is_utk_rwd_url(url)
+    url = normalize_utk_rwd_url(url)
     domain_name = url.split('/')[2]
     debug = util.create_debug_logger(config_dict)
+
+    if is_rwd and await nodriver_utk_rwd_ensure_login(tab, url, config_dict, ocr):
+        return tab
 
     # Home page handling
     home_url_list = [
@@ -1466,6 +2346,8 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
         'https://ticket.com.tw/application/utk01/utk0101_.aspx',
         'https://tickets.udnfunlife.com/application/utk01/utk0101_.aspx'
     ]
+    if is_rwd:
+        home_url_list.append(normalize_utk_rwd_url(f"https://{domain_name}/").lower())
 
     for each_url in home_url_list:
         if each_url == url.lower():
@@ -1602,8 +2484,10 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
             # Redirect to target page after login
             config_homepage = config_dict["homepage"]
 
-            # Check if config_homepage is also a home page URL (skip redirect to avoid loop)
-            config_homepage_normalized = config_homepage.lower().rstrip('/') if config_homepage else ""
+            # Check if config_homepage is also a home page URL (skip redirect to avoid loop).
+            # An RWD homepage is compared in the kham layout, as url is.
+            config_homepage_layout = normalize_utk_rwd_url(config_homepage) if config_homepage else ""
+            config_homepage_normalized = config_homepage_layout.lower().rstrip('/')
             is_config_homepage_also_home = any(
                 config_homepage_normalized == each.rstrip('/')
                 for each in home_url_list
@@ -1614,7 +2498,7 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
             ]
 
             # Redirect only if homepage is different AND not a home page URL
-            if config_homepage and not is_config_homepage_also_home and config_homepage.lower() != url.lower():
+            if config_homepage and not is_config_homepage_also_home and config_homepage_layout.lower() != url.lower():
                 debug.log(f"[KHAM LOGIN] Redirecting to target: {config_homepage}")
                 try:
                     await tab.get(config_homepage)
@@ -1627,8 +2511,7 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
     await nodriver_kham_check_realname_dialog(tab, config_dict)
 
     # KHAM UTK0205 seat selection page (graphical seat map with ticket type buttons)
-    # Reference: ticket.com.tw logic (line 13561) adapted for KHAM
-    if "kham.com.tw" in url and 'utk0205' in url.lower():
+    if ("kham.com.tw" in url or is_rwd) and 'utk0205' in url.lower():
         debug.log("Detected KHAM UTK0205 seat selection page")
 
         is_seat_selection_success = await nodriver_kham_seat_main(tab, config_dict, ocr, domain_name)
@@ -1666,34 +2549,34 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
         await nodriver_kham_go_buy_redirect(tab, domain_name)
 
     # Activity Group Item page (UTK0201_041.aspx?AGID=)
-    # This page has "立即訂購" buttons that redirect to UTK0202
+    # This page is a standard table.eventTABLE listing multiple performances /
+    # ticket types on the SAME date (e.g. physical ticket vs welfare voucher),
+    # each row carrying its own "立即訂購" button.
+    # Issue #357: the buttons redirect to DIFFERENT pages
+    # (physical -> UTK0201_000, voucher -> UTK0202), so the old
+    # 'button.red[onclick*="UTK0202"]' selector only ever matched the voucher row
+    # and clicked buttons[0], ignoring both selection mode and keyword_exclude.
+    # Reuse date_auto_select, which filters eventTABLE rows (keyword_exclude),
+    # applies the selection mode, and clicks the button inside the chosen row.
     if 'utk0201_041.aspx?agid=' in url.lower():
         debug.log("Detected KHAM Activity Group Item page (UTK0201_041)")
 
         # Check realname dialog first
         await nodriver_kham_check_realname_dialog(tab, config_dict)
 
-        # Click "立即訂購" button (redirects to UTK0202)
-        try:
-            click_result = await tab.evaluate('''
-                (function() {
-                    // Find all "立即訂購" buttons that redirect to UTK0202
-                    const buttons = document.querySelectorAll('button.red[onclick*="UTK0202"]');
-                    if (buttons.length > 0) {
-                        // Click the first available button
-                        buttons[0].click();
-                        return buttons.length;
-                    }
-                    return null;
-                })();
-            ''')
-            if click_result:
-                debug.log(f"Clicked buy button, total buttons: {click_result}")
-        except Exception as exc:
-            debug.log(f"Click buy button exception: {exc}")
+        # Stage 4: select the correct performance row (keyword_exclude + mode aware)
+        await nodriver_kham_date_auto_select(tab, domain_name, config_dict)
+
+    # RWD product page: the performance list itself, filled in by XHR after load.
+    # It has no buy button or captcha of its own, so the kham branch below is skipped.
+    if is_rwd and 'utk0201_.aspx?product_id=' in url.lower():
+        list_ready = await _utk_rwd_wait_for(
+            tab, "(() => !!document.querySelector('#PerformanceListTable table.ss'))()", 3.0)
+        if list_ready and config_dict["date_auto_select"]["enable"]:
+            await nodriver_kham_product(tab, domain_name, config_dict)
 
     # Product page (UTK0201_.aspx?product_id=)
-    if 'utk0201_.aspx?product_id=' in url.lower():
+    if 'utk0201_.aspx?product_id=' in url.lower() and not is_rwd:
         is_event_page = len(url.split('/')) == 6
 
         if is_event_page:
@@ -1755,8 +2638,18 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
     if 'utk0201_00.aspx?product_id=' in url.lower():
         is_event_page = len(url.split('/')) == 6
 
+        # #456: a presale box stays on this URL; clicking 立即訂購 again would
+        # clear what was typed into it.
+        if is_event_page and await nodriver_kham_vip_auto_fill(tab, config_dict):
+            return tab
+
         if is_event_page and config_dict["date_auto_select"]["enable"]:
             await nodriver_kham_product(tab, domain_name, config_dict)
+    else:
+        # A presale code is sent once per visit to the performance list.
+        _state.pop("vip_sent", None)
+        _state.pop("vip_send_failures", None)
+        _state.pop("vip_waiting_label", None)
 
     # UDN specific handling
     if 'udnfunlife' in domain_name:
@@ -2291,9 +3184,13 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
 
     else:
         # Kham / Ticket.com.tw handling
-        # Performance page (.aspx?performance_id= & product_id=)
-        # Exclude Activity Group pages (handled separately above)
-        if '.aspx?performance_id=' in url.lower() and 'product_id=' in url.lower() and 'activity_group_id=' not in url.lower():
+        # Performance / area page (.aspx?performance_id= & product_id=)
+        # Issue #357: activity-group physical tickets land on UTK0201_000.aspx,
+        # which carries the SAME query string (performance_id + product_id +
+        # activity_group_id) as the UTK0202 voucher page below. Distinguish by
+        # FILE NAME, not activity_group_id: anything that is not UTK0202 is an
+        # area page (salesTable) and must run the area + sold-out handler.
+        if '.aspx?performance_id=' in url.lower() and 'product_id=' in url.lower() and 'utk0202' not in url.lower():
             model_name = url.split('/')[5] if len(url.split('/')) > 5 else "UTK0204"
             if len(model_name) > 7:
                 model_name = model_name[:7]
@@ -2320,28 +3217,40 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
 
             if config_dict["area_auto_select"]["enable"]:
                 # Switch to auto seat
+                is_seat_mode_ready = True
                 if "ticket.com.tw" in url:
                     # Ticket.com.tw uses different selector
                     await nodriver_ticket_switch_to_auto_seat(tab)
                 else:
-                    await nodriver_kham_switch_to_auto_seat(tab)
+                    is_seat_mode_ready = await nodriver_kham_switch_to_auto_seat(tab, config_dict)
+                if not is_seat_mode_ready:
+                    # #458: an area click now would open the self-pick seat map.
+                    return tab
 
-                # Clean sold out rows (kham specific)
+                # Clean sold out rows (kham specific). Only strip the rows here;
+                # do NOT location.reload() when all rows are sold out. A bare
+                # location.reload() bypasses auto_reload_page_interval and reloads
+                # the sold-out page in place every loop (~1x/sec), which Doc 13
+                # (Simple Wait) and issue-322 both rule out. When every row is
+                # sold out, nodriver_kham_performance() below sees zero area rows,
+                # sets is_need_refresh, and reloads via the throttled Simple Wait
+                # path instead.
                 if "kham.com.tw" in url:
                     try:
                         await tab.evaluate('''
                             (function() {
                                 const soldoutRows = document.querySelectorAll('tr.Soldout');
                                 soldoutRows.forEach(row => row.remove());
-
-                                const ticketItems = document.querySelectorAll('tr.status_tr');
-                                if (ticketItems.length === 0) {
-                                    location.reload();
-                                }
                             })();
                         ''')
                     except:
                         pass
+
+                # An RWD area row only forwards its click to the seat-map <area>,
+                # which arrives by XHR; a click before that goes nowhere.
+                if is_rwd:
+                    await _utk_rwd_wait_for(
+                        tab, "(() => document.querySelectorAll('#mapdata area').length > 0)()", 2.0)
 
                 # Area selection and captcha
                 is_price_assign_by_bot, is_captcha_sent = await nodriver_kham_performance(
@@ -2448,7 +3357,6 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
                         debug.log(f"[SUBMIT] Click chkCart/addShoppingCart button fail: {exc}")
 
         # Ticket.com.tw UTK0205 seat selection page (graphical seat map)
-        # Reference: chrome_tixcraft.py line 9884-9892
         if "ticket.com.tw" in url and 'utk0205' in url.lower():
             debug.log("Detected ticket.com.tw UTK0205 seat selection page")
 
@@ -2456,9 +3364,12 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
 
             debug.log(f"Seat selection result: {is_seat_selection_success}")
 
-        # UTK0202 page - Activity Group ticket selection (new format)
+        # UTK0202 page - Activity Group voucher ticket selection (new format)
         # URL: UTK0202_.aspx?PERFORMANCE_ID=xxx&PRODUCT_ID=xxx&ACTIVITY_GROUP_ID=xxx&ACTIVITY_GROUP_ITEM_ID=xxx
-        if '.aspx?performance_id=' in url.lower() and 'activity_group_id=' in url.lower():
+        # Issue #357: must match the UTK0202 file name explicitly, otherwise the
+        # physical-ticket UTK0201_000 area page (identical query string) is
+        # wrongly treated as a captcha page and spins forever on empty OCR.
+        if 'utk0202' in url.lower() and '.aspx?performance_id=' in url.lower() and 'activity_group_id=' in url.lower():
             model_name = url.split('/')[5] if len(url.split('/')) > 5 else "UTK0202"
             if len(model_name) > 7:
                 model_name = model_name[:7]
@@ -2540,13 +3451,26 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
 
         # UTK0202/UTK0205 page - Ticket number selection page
         # URL: UTK0202_.aspx?PERFORMANCE_ID=xxx&PERFORMANCE_PRICE_AREA_ID=xxx
-        # Reference: chrome_tixcraft.py line 9895-9941
-        if '.aspx?performance_id=' in url.lower() and 'performance_price_area_id=' in url.lower():
+        # RWD UTK0202 also comes without PERFORMANCE_PRICE_AREA_ID: 中信's date
+        # list opens it with every area of the performance on one page.
+        is_rwd_amount_page = is_rwd and '/utk0202_.aspx?performance_id=' in url.lower()
+        if ('.aspx?performance_id=' in url.lower() and 'performance_price_area_id=' in url.lower()) or is_rwd_amount_page:
             model_name = url.split('/')[5] if len(url.split('/')) > 5 else "UTK0202"
             if len(model_name) > 7:
                 model_name = model_name[:7]
 
             debug.log(f"Detected UTK0202/UTK0205 ticket number selection page, model: {model_name}")
+
+            # RWD: pick the row before any OCR. Nothing to buy (sold out, no
+            # keyword match) reloads at the area-page pace instead of submitting.
+            if is_rwd_amount_page and not await nodriver_utk_rwd_assign_ticket_number(tab, url, config_dict):
+                try:
+                    await tab.reload()
+                except Exception as exc:
+                    debug.log(f"[CPBL AMOUNT] Reload exception: {exc}")
+                reload_interval = util.get_reload_interval(config_dict)
+                await tab.sleep(max(reload_interval, CONST_KHAM_RELOAD_SETTLE))
+                return tab
 
             is_captcha_sent = False
 
@@ -2601,7 +3525,9 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
             # Set ticket number
             # For Kham UTK0202 page, there may be multiple ticket types (原價, 身心障礙票, etc.)
             # We need to select the correct input based on ticket type name
-            if "ticket.com.tw" in url:
+            if is_rwd_amount_page:
+                pass  # assigned at the top of this branch
+            elif "ticket.com.tw" in url:
                 select_query = 'div.qty-select input[type="text"]'
                 try:
                     await tab.evaluate(f'''
@@ -2777,10 +3703,11 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
                     except Exception as e:
                         debug.log(f"Login detection error: {e}")
 
-                # If login required, trigger idle and don't submit
+                # If login required, skip submit and let the next loop retry.
+                # Idle triggering belongs to the settings/Web UI layer; with
+                # auto-login configured, nodriver_kham_login handles this case.
                 if need_login:
-                    settings.maxbot_idle()
-                    debug.log("[IDLE ACTIVATED] Waiting for manual login - ticket number and captcha already filled")
+                    debug.log("[LOGIN REQUIRED] Skip submit - waiting for login (auto-login or manual)")
                 else:
                     # Normal submit flow
                     try:
@@ -2883,16 +3810,19 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
                         debug.log(f"[UDN LOGIN] Attempting login with account: {udn_account[:3]}***")
                         await nodriver_kham_login(tab, udn_account, udn_password, ocr, config_dict=config_dict)
 
+                # Each account is filled only on its own site: the RWD team sites
+                # are normalized onto this same login URL, and must never receive
+                # KHAM or ticket.com.tw credentials.
                 # Kham login
                 kham_account = config_dict["accounts"]["kham_account"]
                 kham_password = config_dict["accounts"]["kham_password"].strip()
-                if len(kham_account) > 4:
+                if len(kham_account) > 4 and domain_name.endswith('kham.com.tw'):
                     await nodriver_kham_login(tab, kham_account, kham_password, ocr, config_dict=config_dict)
 
                 # Ticket.com.tw login
                 ticket_account = config_dict["accounts"]["ticket_account"]
                 ticket_password = config_dict["accounts"]["ticket_password"].strip()
-                if len(ticket_account) > 4:
+                if len(ticket_account) > 4 and domain_name.endswith('ticket.com.tw'):
                     # Use dedicated ticket login function (different selectors)
                     await nodriver_ticket_login(tab, ticket_account, ticket_password, config_dict)
 
@@ -2919,7 +3849,7 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
         if config_dict["advanced"]["headless"]:
             if not _state["is_popup_checkout"]:
                 import webbrowser
-                checkout_url = url
+                checkout_url = raw_url
                 print(f"搶票成功，請前往該帳號訂單查看: {checkout_url}")
                 webbrowser.open_new(checkout_url)
                 _state["is_popup_checkout"] = True
@@ -2937,7 +3867,6 @@ async def nodriver_ticket_login(tab, account, password, config_dict):
     [TESTED] 已完整測試 - T004 暫停機制補完
     [TESTED] 已完整測試 - 登入邏輯驗證
 
-    Reference: chrome_tixcraft.py ticket_login (Line 5553-5612)
     URL: https://ticket.com.tw/application/utk13/utk1306_.aspx
     """
     # 函數開始檢查暫停 [T004修正]
@@ -3013,6 +3942,10 @@ async def nodriver_kham_seat_type_auto_select(tab, config_dict, area_keyword_ite
     """
     debug = util.create_debug_logger(config_dict)
     is_seat_type_assigned = False
+    # Tells nodriver_kham_seat_main apart "no seat type is usable" (the page
+    # has loaded and this area is spent) from "no buttons yet" (still loading):
+    # both return False here.
+    _state["kham_seat_types_exhausted"] = False
 
     # Clean keyword quotes
     # NOTE: This function only supports single keyword or space-separated AND logic (e.g., "VIP 區")
@@ -3181,13 +4114,28 @@ async def nodriver_kham_seat_type_auto_select(tab, config_dict, area_keyword_ite
             debug.log("[KHAM SEAT TYPE] No ticket type buttons found")
             return False
 
-        # Step 4: Filter disabled buttons
-        enabled_buttons = [btn for btn in ticket_buttons if not btn['disabled']]
+        # Step 4: Filter disabled buttons, then apply keyword_exclude here so that
+        # keyword matching and the first-button fallback below share one clean
+        # candidate list -- an excluded seat type can never be auto-picked.
+        #
+        # Guard the empty text: is_row_match_keyword reports a match for empty
+        # text, so a button whose label could not be extracted would otherwise
+        # count as excluded and drop out of the first-button fallback too.
+        enabled_buttons = []
+        for btn in ticket_buttons:
+            if btn['disabled']:
+                continue
+            button_text = btn.get('text', '')
+            if button_text and util.reset_row_text_if_match_keyword_exclude(config_dict, button_text):
+                debug.log(f"[KHAM SEAT TYPE] Excluded by keyword_exclude: {button_text}")
+                continue
+            enabled_buttons.append(btn)
 
         debug.log(f"[KHAM SEAT TYPE] Found {len(enabled_buttons)} enabled button(s)")
 
         if len(enabled_buttons) == 0:
-            debug.log("[KHAM SEAT TYPE] All buttons are disabled")
+            debug.log("[KHAM SEAT TYPE] All buttons are disabled or excluded")
+            _state["kham_seat_types_exhausted"] = True
             return False
 
         # Step 5: Match and select button using Python logic
@@ -3196,11 +4144,6 @@ async def nodriver_kham_seat_type_auto_select(tab, config_dict, area_keyword_ite
         for btn in enabled_buttons:
             button_text = btn.get('text', '')
             if not button_text:
-                continue
-
-            # 使用 util 檢查是否應該排除（依據設定檔的 keyword_exclude）
-            if util.reset_row_text_if_match_keyword_exclude(config_dict, button_text):
-                debug.log(f"[KHAM SEAT TYPE] Excluded by keyword_exclude: {button_text}")
                 continue
 
             # 關鍵字匹配邏輯
@@ -3224,7 +4167,8 @@ async def nodriver_kham_seat_type_auto_select(tab, config_dict, area_keyword_ite
             matched_button = enabled_buttons[0]
             debug.log(f"[KHAM SEAT TYPE] No keyword match, using first button: {matched_button.get('text', '')}")
 
-        # Step 6: Click matched button using CDP Input.dispatchMouseEvent (per nodriver API guide Example 3)
+        # Step 6: Click the matched button with JavaScript (btn.click()); the CDP steps below
+        # only locate and scroll the element, no mouse event is dispatched
         if matched_button is not None:
             button_text = matched_button.get('text', '')
             backend_node_id = matched_button.get('backend_node_id')
@@ -3269,8 +4213,8 @@ async def nodriver_kham_seat_type_auto_select(tab, config_dict, area_keyword_ite
 
                                     debug.log(f"[KHAM SEAT TYPE] Box model center: ({center_x:.1f}, {center_y:.1f})")
 
-                                    # Step 6.4: Use JavaScript to click (CDP input module not available)
-                                    # Since JavaScript fallback already works, skip CDP mouse event
+                                    # Step 6.4: The click itself is done by the JavaScript click below;
+                                    # the box model center is only logged
                                     debug.log(f"[KHAM SEAT TYPE] Using JavaScript click (CDP input unavailable)")
                                 else:
                                     debug.log(f"[KHAM SEAT TYPE] Failed to get box model content: {box_model}")
@@ -3286,7 +4230,7 @@ async def nodriver_kham_seat_type_auto_select(tab, config_dict, area_keyword_ite
                 else:
                     debug.log(f"[KHAM SEAT TYPE] backend_node_id is None, using JavaScript fallback")
 
-                # Fallback: If CDP click failed, try JavaScript click
+                # Click the matched button with JavaScript (the only click path)
                 if not is_seat_type_assigned:
                     try:
                         debug.log(f"[KHAM SEAT TYPE] Attempting JavaScript fallback click")
@@ -3328,8 +4272,13 @@ async def nodriver_kham_seat_type_auto_select(tab, config_dict, area_keyword_ite
 
     return is_seat_type_assigned
 
-async def nodriver_kham_seat_auto_select(tab, config_dict):
+async def nodriver_kham_seat_auto_select(tab, config_dict, rwd=False, court=False):
     """
+    rwd=True: a 中職 RWD seat map, whose free seats carry no 'empty' class
+    (see CONST_UTK_RWD_EMPTY_SEAT_IMG); everything else is shared.
+    court=True: a basketball seat map (CONST_UTK_RWD_COURT_SITES); in a row,
+    take the seats on the side facing the court centre line.
+
     寬宏售票 - 自動選擇座位，優化策略：舞台方向智慧選座
     HTML structure:
     - Stage direction: <div class="stageDirection topright/topleft/downright/downleft/top/down/left/right">
@@ -3337,8 +4286,10 @@ async def nodriver_kham_seat_auto_select(tab, config_dict):
     - Sold seats: <td class="people up/down/left/right">
 
     舞台方向邏輯：
-    - up: 排數越小越前，每排選中間座位
-    - down: 排數越大越前，每排選中間座位
+    - up: 座位圖上越上方的排越前
+    - down: 座位圖上越下方的排越前（依畫面位置，不看排號：中信特攻的排號由球場往上遞增）
+    - up/down 同一排內：籃球（court=True）依票區在場館圖的左右位置，選靠球場中線那一側；
+      其他選第一段連續座位，不連續時從空位清單中間取
     - left: 座位號越小越前，每列選中間排
     - right: 座位號越大越前，每列選中間排
     - topright/topleft/downright/downleft: 組合方向，優先處理主要方向
@@ -3357,6 +4308,16 @@ async def nodriver_kham_seat_auto_select(tab, config_dict):
                 const ticketNumber = {ticket_number};
                 const allowNonAdjacent = {json.dumps(allow_non_adjacent)};
                 const showDebug = {json.dumps(show_debug)};
+                const rwdSeat = {json.dumps(bool(rwd))};
+                const rwdEmptyImg = {json.dumps(CONST_UTK_RWD_EMPTY_SEAT_IMG)};
+                const courtSeat = {json.dumps(bool(court))};
+                const centreBand = {json.dumps(CONST_UTK_RWD_COURT_CENTRE_BAND)};
+
+                function isEmptySeat(td) {{
+                    if (td.classList.contains('empty')) return true;
+                    return rwdSeat && td.hasAttribute('title') &&
+                        (td.style.backgroundImage || '').indexOf(rwdEmptyImg) >= 0;
+                }}
 
                 // Step 0: Detect stage direction
                 const stageDiv = document.querySelector('.stageDirection');
@@ -3377,6 +4338,20 @@ async def nodriver_kham_seat_auto_select(tab, config_dict):
                     console.log('[KHAM SEAT] Stage direction: ' + stageDirection);
                 }}
 
+                // Row labels seen on kham: "17排", "H排", and "B31排" (a letter
+                // prefix on a numbered row, 6樓包廂 at 台北國際會議中心). Letter-only and
+                // number-only rows keep their old values (H -> 8, 17 -> 17); a
+                // prefixed row sorts as a block per letter (B31 -> 2031).
+                function parseRowNum(rowText) {{
+                    const m = rowText.match(/([A-Z]*)(\d*)排/);
+                    if (!m || (!m[1] && !m[2])) return NaN;
+                    let letters = 0;
+                    for (let i = 0; i < m[1].length; i++) {{
+                        letters = letters * 26 + (m[1].charCodeAt(i) - 64);
+                    }}
+                    return m[2] ? letters * 1000 + parseInt(m[2]) : letters;
+                }}
+
                 // Step 1: Find all available seats with REAL DOM positions
                 // Important: Use real TD column index, not filtered array index
                 // This correctly handles spacer TDs (<td>&nbsp;</td>) that represent aisles/separators
@@ -3387,7 +4362,7 @@ async def nodriver_kham_seat_auto_select(tab, config_dict):
                 Array.from(allTableRows).forEach(tr => {{
                     const allTds = tr.children;
                     for (let colIndex = 0; colIndex < allTds.length; colIndex++) {{
-                        if (allTds[colIndex].classList.contains('empty')) {{
+                        if (isEmptySeat(allTds[colIndex])) {{
                             totalAvailableSeats++;
                         }}
                     }}
@@ -3403,42 +4378,35 @@ async def nodriver_kham_seat_auto_select(tab, config_dict):
 
                 const selectedSeats = [];
                 let usedFallback = false;
+                let centreSide = null; // court maps: side of the row facing the centre line
 
                 // Step 2-4: Group, sort and select based on stage direction
                 if (stageDirection === 'up' || stageDirection === 'down') {{
                     // GROUP BY ROW: For top/bottom stages
                     const rows = {{}};
+                    // Map position (table row index) of each row label: the
+                    // labels can run either way (中信特攻: I排 drawn above E排
+                    // with the court below), so front/back follows the map.
+                    const rowPos = {{}};
 
                     // Second pass: collect seats with REAL DOM column index
-                    Array.from(allTableRows).forEach(tr => {{
+                    Array.from(allTableRows).forEach((tr, trIndex) => {{
                         const allTds = tr.children;
                         for (let colIndex = 0; colIndex < allTds.length; colIndex++) {{
                             const seat = allTds[colIndex];
-                            if (seat.classList.contains('empty')) {{
+                            if (isEmptySeat(seat)) {{
                                 const title = seat.getAttribute('title');
                                 if (title && title.includes('排') && title.includes('號')) {{
                                     const parts = title.split('-');
                                     if (parts.length >= 3) {{
-                                        // [KHAM] Parse row number (support both letter and number rows)
-                                        let rowNum;
-                                        const rowText = parts[1]; // e.g. "H排" or "17排"
-                                        const letterMatch = rowText.match(/([A-Z]+)排/);
-                                        if (letterMatch) {{
-                                            // Letter row (H排 -> 8, I排 -> 9, etc.)
-                                            const letters = letterMatch[1];
-                                            rowNum = 0;
-                                            for (let i = 0; i < letters.length; i++) {{
-                                                rowNum = rowNum * 26 + (letters.charCodeAt(i) - 64);
-                                            }}
-                                        }} else {{
-                                            // Numeric row
-                                            rowNum = parseInt(rowText.replace('排', ''));
-                                        }}
+                                        const rowNum = parseRowNum(parts[1]); // e.g. "H排", "17排", "B31排"
                                         const seatNum = parseInt(parts[2].replace('號', ''));
                                         if (!isNaN(rowNum) && !isNaN(seatNum)) {{
                                             if (!rows[rowNum]) rows[rowNum] = [];
+                                            if (!(rowNum in rowPos)) rowPos[rowNum] = trIndex;
                                             // CRITICAL: Use REAL colIndex as domIndex, not filtered array index
-                                            rows[rowNum].push({{ elem: seat, num: seatNum, title: title, domIndex: colIndex }});
+                                            rows[rowNum].push({{ elem: seat, num: seatNum, title: title, domIndex: colIndex,
+                                                mid: (allTds.length - 1) / 2 }});
                                         }}
                                     }}
                                 }}
@@ -3446,95 +4414,82 @@ async def nodriver_kham_seat_auto_select(tab, config_dict):
                         }}
                     }});
 
-                    // Helper function: calculate row quality score
-                    function calculateRowQuality(rowSeats) {{
-                        const totalSeats = rowSeats.length;
-
-                        // Find max continuous segment (based on DOM index, not seat number)
-                        let maxContinuous = 1;
-                        let currentContinuous = 1;
-                        for (let i = 0; i < rowSeats.length - 1; i++) {{
-                            const domGap = rowSeats[i + 1].domIndex - rowSeats[i].domIndex;
-                            if (domGap === 1) {{
-                                // Adjacent in DOM
-                                currentContinuous++;
-                                maxContinuous = Math.max(maxContinuous, currentContinuous);
-                            }} else {{
-                                // Gap found
-                                currentContinuous = 1;
-                            }}
-                        }}
-
-                        // Calculate middle seats ratio (seats in middle 50%)
-                        const middleStart = Math.floor(totalSeats * 0.25);
-                        const middleEnd = Math.floor(totalSeats * 0.75);
-                        let middleCount = 0;
-                        rowSeats.forEach((seat, idx) => {{
-                            if (idx >= middleStart && idx < middleEnd) middleCount++;
+                    // Basketball: the seat page carries the venue map, drawn the
+                    // same way up as the seat map. A section left of the map's
+                    // middle has its central seats on the right of its rows.
+                    function courtCentreSide() {{
+                        const input = document.querySelector('#PRICE_AREA_ID');
+                        const areaId = (input && input.value) ||
+                            new URLSearchParams(location.search).get('PERFORMANCE_PRICE_AREA_ID');
+                        if (!areaId) return 'middle';
+                        const all = [];
+                        const mine = [];
+                        document.querySelectorAll('map area[coords]').forEach(area => {{
+                            const xs = area.getAttribute('coords').split(',')
+                                .filter((_, i) => i % 2 === 0).map(Number);
+                            if (xs.length === 0 || xs.some(x => !isFinite(x))) return;
+                            all.push(...xs);
+                            if ((area.getAttribute('href') || '').indexOf("'" + areaId + "'") >= 0) mine.push(...xs);
                         }});
-                        const middleRatio = middleCount / Math.max(1, (middleEnd - middleStart));
-
-                        // Three-tier quality score:
-                        // 1. Priority: has enough continuous seats
-                        // 2. Priority: middle seat ratio
-                        // 3. Priority: stage direction preference
-                        return {{
-                            maxContinuous: maxContinuous,
-                            totalSeats: totalSeats,
-                            middleRatio: middleRatio,
-                            score: (maxContinuous >= ticketNumber) ? 100 + middleRatio : maxContinuous + middleRatio
-                        }};
+                        if (mine.length === 0) return 'middle';
+                        const lo = Math.min(...all);
+                        const hi = Math.max(...all);
+                        if (!(hi > lo)) return 'middle';
+                        const ratio = (mine.reduce((t, x) => t + x, 0) / mine.length - lo) / (hi - lo);
+                        if (Math.abs(ratio - 0.5) < centreBand) return 'middle';
+                        return ratio < 0.5 ? 'right' : 'left';
+                    }}
+                    centreSide = courtSeat ? courtCentreSide() : null;
+                    // Lower is more central.
+                    function centreDistance(seat) {{
+                        if (centreSide === 'right') return -seat.domIndex;
+                        if (centreSide === 'left') return seat.domIndex;
+                        return Math.abs(seat.domIndex - seat.mid);
                     }}
 
-                    // Sort rows by stage direction
-                    let sortedRows;
-                    if (stageDirection === 'up') {{
-                        // Stage at top: smaller row number = closer to stage
-                        sortedRows = Object.entries(rows).sort((a, b) => parseInt(a[0]) - parseInt(b[0]));
-                    }} else {{
-                        // Stage at bottom: larger row number = closer to stage
-                        sortedRows = Object.entries(rows).sort((a, b) => parseInt(b[0]) - parseInt(a[0]));
+                    function pickRun(rowSeats) {{
+                        // Adjacent seats in DOM order; court: the run nearest the centre line.
+                        const runs = [];
+                        for (let s = 0; s <= rowSeats.length - ticketNumber; s++) {{
+                            let continuous = true;
+                            for (let i = 0; i < ticketNumber - 1; i++) {{
+                                if (rowSeats[s + i + 1].domIndex - rowSeats[s + i].domIndex > 1) {{
+                                    continuous = false;
+                                    break;
+                                }}
+                            }}
+                            if (!continuous) continue;
+                            const run = rowSeats.slice(s, s + ticketNumber);
+                            if (!centreSide) return run;
+                            runs.push(run);
+                        }}
+                        if (runs.length === 0) return null;
+                        const total = (run) => run.reduce((t, seat) => t + centreDistance(seat), 0);
+                        return runs.reduce((best, run) => total(run) < total(best) ? run : best);
                     }}
+
+                    function pickSpread(rowSeats, limit) {{
+                        // Non-adjacent seats; court: nearest the centre line, else from the middle of the list.
+                        if (centreSide) return [...rowSeats].sort((a, b) => centreDistance(a) - centreDistance(b)).slice(0, limit);
+                        const startIdx = Math.max(0, Math.floor((rowSeats.length - ticketNumber) / 2));
+                        return rowSeats.slice(startIdx, startIdx + limit);
+                    }}
+
+                    // Sort rows by stage direction: rows drawn nearest the stage first
+                    const sortedRows = Object.entries(rows).sort((a, b) => stageDirection === 'up'
+                        ? rowPos[a[0]] - rowPos[b[0]]    // stage at top: topmost row first
+                        : rowPos[b[0]] - rowPos[a[0]]);  // stage at bottom: lowest row first
 
                     // Select seats from front rows
                     for (const [rowNum, rowSeats] of sortedRows) {{
                         // Sort by DOM order (domIndex) to maintain continuity
                         rowSeats.sort((a, b) => a.domIndex - b.domIndex);
-                        const seatCount = rowSeats.length;
-
                         if (allowNonAdjacent) {{
-                            // Non-adjacent mode: select from middle of row
-                            const startIdx = Math.max(0, Math.floor((seatCount - ticketNumber) / 2));
-                            for (let i = 0; i < Math.min(ticketNumber, seatCount); i++) {{
-                                if (startIdx + i < rowSeats.length) {{
-                                    selectedSeats.push(rowSeats[startIdx + i]);
-                                    if (selectedSeats.length >= ticketNumber) break;
-                                }}
-                            }}
+                            selectedSeats.push(...pickSpread(rowSeats, ticketNumber - selectedSeats.length));
                         }} else {{
-                            // Adjacent mode: find continuous seats in DOM order
-                            for (let startIdx = 0; startIdx <= rowSeats.length - ticketNumber; startIdx++) {{
-                                let continuous = true;
-                                for (let i = 0; i < ticketNumber - 1; i++) {{
-                                    const currentDomIdx = rowSeats[startIdx + i].domIndex;
-                                    const nextDomIdx = rowSeats[startIdx + i + 1].domIndex;
-                                    const domGap = nextDomIdx - currentDomIdx;
-                                    if (domGap > 1) {{
-                                        // Seats are not adjacent in DOM
-                                        continuous = false;
-                                        break;
-                                    }}
-                                }}
-
-                                if (continuous) {{
-                                    for (let i = 0; i < ticketNumber; i++) {{
-                                        selectedSeats.push(rowSeats[startIdx + i]);
-                                    }}
-                                    break;
-                                }}
-                            }}
+                            const run = pickRun(rowSeats);
+                            if (run) selectedSeats.push(...run);
                         }}
-
                         if (selectedSeats.length >= ticketNumber) break;
                     }}
 
@@ -3542,14 +4497,7 @@ async def nodriver_kham_seat_auto_select(tab, config_dict):
                     if (!allowNonAdjacent && selectedSeats.length < ticketNumber) {{
                         for (const [rowNum, rowSeats] of sortedRows) {{
                             rowSeats.sort((a, b) => a.domIndex - b.domIndex);
-                            const seatCount = rowSeats.length;
-                            const startIdx = Math.max(0, Math.floor((seatCount - ticketNumber) / 2));
-                            for (let i = 0; i < seatCount; i++) {{
-                                if (startIdx + i < rowSeats.length) {{
-                                    selectedSeats.push(rowSeats[startIdx + i]);
-                                    if (selectedSeats.length >= ticketNumber) break;
-                                }}
-                            }}
+                            selectedSeats.push(...pickSpread(rowSeats, ticketNumber - selectedSeats.length));
                             if (selectedSeats.length >= ticketNumber) break;
                         }}
                         if (selectedSeats.length >= ticketNumber) usedFallback = true;
@@ -3565,26 +4513,12 @@ async def nodriver_kham_seat_auto_select(tab, config_dict):
                         const allTds = tr.children;
                         for (let colIndex = 0; colIndex < allTds.length; colIndex++) {{
                             const seat = allTds[colIndex];
-                            if (seat.classList.contains('empty')) {{
+                            if (isEmptySeat(seat)) {{
                                 const title = seat.getAttribute('title');
                                 if (title && title.includes('排') && title.includes('號')) {{
                                     const parts = title.split('-');
                                     if (parts.length >= 3) {{
-                                        // [KHAM] Parse row number (support both letter and number rows)
-                                        let rowNum;
-                                        const rowText = parts[1]; // e.g. "H排" or "17排"
-                                        const letterMatch = rowText.match(/([A-Z]+)排/);
-                                        if (letterMatch) {{
-                                            // Letter row (H排 -> 8, I排 -> 9, etc.)
-                                            const letters = letterMatch[1];
-                                            rowNum = 0;
-                                            for (let i = 0; i < letters.length; i++) {{
-                                                rowNum = rowNum * 26 + (letters.charCodeAt(i) - 64);
-                                            }}
-                                        }} else {{
-                                            // Numeric row
-                                            rowNum = parseInt(rowText.replace('排', ''));
-                                        }}
+                                        const rowNum = parseRowNum(parts[1]); // e.g. "H排", "17排", "B31排"
                                         const seatNum = parseInt(parts[2].replace('號', ''));
                                         if (!isNaN(rowNum) && !isNaN(seatNum)) {{
                                             if (!columns[seatNum]) columns[seatNum] = [];
@@ -3684,7 +4618,8 @@ async def nodriver_kham_seat_auto_select(tab, config_dict):
                     selected: clickedCount,
                     titles: clickedTitles,
                     direction: stageDirection,
-                    usedFallback: usedFallback
+                    usedFallback: usedFallback,
+                    centreSide: centreSide
                 }};
             }})();
         ''')
@@ -3717,6 +4652,8 @@ async def nodriver_kham_seat_auto_select(tab, config_dict):
         if debug.enabled:
             stage_dir = result_dict.get('direction', 'unknown')
             debug.log(f"[KHAM SEAT] Stage direction: {stage_dir}")
+            if result_dict.get('centreSide'):
+                debug.log(f"[KHAM SEAT] Court centre line is on the {result_dict['centreSide']} of the rows")
             debug.log(f"[KHAM SEAT] Found {result_dict.get('found', 0)} available seats")
             debug.log(f"[KHAM SEAT] Selected {result_dict.get('selected', 0)}/{ticket_number} seats")
             if result_dict.get('titles'):
@@ -3730,6 +4667,142 @@ async def nodriver_kham_seat_auto_select(tab, config_dict):
             traceback.print_exc()
 
     return is_seat_assigned
+
+# 追蹤每個票區的刷新次數：{area_key: reload_count}
+KHAM_SEAT_RELOAD_TRACKER = {}
+
+def clear_kham_seat_reload_tracker(url):
+    """清除指定票區或網址的刷新次數記錄"""
+    global KHAM_SEAT_RELOAD_TRACKER
+    try:
+        import urllib.parse
+        parsed = urllib.parse.urlparse(str(url))
+        params = urllib.parse.parse_qs(parsed.query)
+        area_id = params.get("PERFORMANCE_PRICE_AREA_ID", [None])[0]
+        if area_id:
+            KHAM_SEAT_RELOAD_TRACKER.pop(area_id, None)
+        KHAM_SEAT_RELOAD_TRACKER.pop(str(url), None)
+    except Exception:
+        pass
+
+async def nodriver_kham_handle_seat_unavailable(tab, config_dict):
+    """
+    寬宏售票 UTK0205 座位頁面空位不足時的處理機制：
+    1. 首次發現無位時：最多點擊「更新座位」(.btn-update / top.location.reload) 刷新一次。
+    2. 刷新一次後仍無位時：返回票區列表（UTK0204）重新找其他位置。
+    """
+    global KHAM_SEAT_RELOAD_TRACKER
+    debug = util.create_debug_logger(config_dict)
+
+    current_url = str(tab.target.url) if tab and tab.target else ""
+    area_key = current_url
+
+    # 嘗試由網址取得 PERFORMANCE_PRICE_AREA_ID
+    import urllib.parse
+    try:
+        parsed_url = urllib.parse.urlparse(current_url)
+        params = urllib.parse.parse_qs(parsed_url.query)
+        area_id = params.get("PERFORMANCE_PRICE_AREA_ID", [None])[0]
+        if area_id:
+            area_key = area_id
+    except Exception:
+        pass
+
+    # 取得票區名稱以利記錄日誌
+    area_name = ""
+    try:
+        name_res = await tab.evaluate('''
+            (() => {
+                const el = document.querySelector('#AREA_NAME');
+                return el ? el.textContent.trim() : '';
+            })()
+        ''')
+        parsed_name = util.parse_nodriver_result(name_res)
+        if isinstance(parsed_name, str):
+            area_name = parsed_name
+    except Exception:
+        pass
+
+    area_display = f"「{area_name}」({area_key})" if area_name else f"({area_key})"
+    reload_count = KHAM_SEAT_RELOAD_TRACKER.get(area_key, 0)
+
+    if reload_count == 0:
+        # 第一次發現空位不足：最多更新座位刷新一次
+        KHAM_SEAT_RELOAD_TRACKER[area_key] = 1
+        debug.log(f"[KHAM SEAT] 票區 {area_display} 可用空位不足，嘗試點擊「更新座位」刷新一次...")
+
+        try:
+            await tab.evaluate('''
+                (() => {
+                    const btnUpdate = document.querySelector('.btn-update, div[onclick*="reload"]');
+                    if (btnUpdate) {
+                        btnUpdate.click();
+                        return { success: true, method: 'btn_click' };
+                    }
+                    if (typeof top !== 'undefined' && top.location) {
+                        top.location.reload();
+                        return { success: true, method: 'top_reload' };
+                    }
+                    window.location.reload();
+                    return { success: true, method: 'window_reload' };
+                })()
+            ''')
+        except Exception as exc:
+            debug.log(f"[KHAM SEAT] 更新座位失敗: {exc}")
+
+        # Floor the wait as the area page does: a seat map read before the
+        # reload finishes is empty and would abandon an area that has seats.
+        reload_interval = util.get_reload_interval(config_dict, default=0.1)
+        wait_sec = max(reload_interval, CONST_KHAM_RELOAD_SETTLE)
+        await asyncio_sleep_with_pause_check(wait_sec)
+        return True
+
+    else:
+        # 刷新一次後依然無位：切換票區重新尋找其他位置
+        KHAM_SEAT_RELOAD_TRACKER.pop(area_key, None)
+        debug.log(f"[KHAM SEAT] 票區 {area_display} 刷新一次後仍無空位，返回票區列表重新找其他位置...")
+
+        try:
+            # The 切換票區 button calls showPic(), which only returns to the
+            # previous page on some events; elsewhere it just opens the area
+            # map over the same seat page, and the next round lands on the same
+            # area again (seen 2026-09-24, 6樓包廂). Go back to the area list
+            # (UTK0204) the way showPic does, so area selection picks again
+            # under the user's area keywords. Without history, fall back to it.
+            await tab.evaluate('''
+                (() => {
+                    if (window.history.length > 1) {
+                        top.history.back();
+                        return 'history_back';
+                    }
+                    if (typeof showPic === 'function') {
+                        showPic();
+                        return 'showPic';
+                    }
+                    return 'none';
+                })()
+            ''')
+        except Exception as exc:
+            debug.log(f"[KHAM SEAT] 點擊切換票區失敗: {exc}")
+
+        await asyncio_sleep_with_pause_check(0.8)
+        return True
+
+async def _kham_seat_map_loaded(tab):
+    """True once #TBL has been parsed and holds seat cells.
+
+    A seat map that is still parsing reads as "no seats", the same as a full
+    one. Only a parsed map that still yields no seats should reach
+    nodriver_kham_handle_seat_unavailable.
+    """
+    try:
+        result = await tab.evaluate('''
+            (() => document.readyState !== 'loading' &&
+                   document.querySelectorAll('table#TBL td').length > 0)()
+        ''')
+        return result is True
+    except Exception:
+        return False
 
 async def nodriver_kham_seat_main(tab, config_dict, ocr, domain_name):
     """
@@ -3763,6 +4836,7 @@ async def nodriver_kham_seat_main(tab, config_dict, ocr, domain_name):
         debug.log(f"[KHAM SEAT] Already have {already_selected_count} seats (need {ticket_number}), skipping to submit")
         is_seat_type_assigned = True
         is_seat_assigned = True
+        clear_kham_seat_reload_tracker(tab.target.url)
     else:
         # Step 1: Select seat type
         area_keyword = config_dict["area_auto_select"]["area_keyword"].strip()
@@ -3773,7 +4847,23 @@ async def nodriver_kham_seat_main(tab, config_dict, ocr, domain_name):
         # Step 2: Select seats
         is_seat_assigned = False
         if is_seat_type_assigned:
-            is_seat_assigned = await nodriver_kham_seat_auto_select(tab, config_dict)
+            is_seat_assigned = await nodriver_kham_seat_auto_select(
+                tab, config_dict, rwd=is_utk_rwd_url(domain_name),
+                court=is_utk_rwd_court_url(tab.target.url))
+
+        if not is_seat_assigned:
+            # Refresh-then-switch-area only for a loaded page whose area cannot
+            # be bought; no seat type buttons or #TBL still parsing means
+            # mid-load, so retry next pass. UDN is excluded: the handler's
+            # selectors and history.back() fallback were only verified on kham.
+            types_exhausted = _state.get("kham_seat_types_exhausted", False)
+            page_ready = types_exhausted or (
+                is_seat_type_assigned and await _kham_seat_map_loaded(tab))
+            if 'udnfunlife' not in domain_name and page_ready:
+                await nodriver_kham_handle_seat_unavailable(tab, config_dict)
+            return False
+        else:
+            clear_kham_seat_reload_tracker(tab.target.url)
 
     # Step 3: Handle captcha (reuse KHAM OCR)
     is_captcha_sent = False
@@ -3795,6 +4885,11 @@ async def nodriver_kham_seat_main(tab, config_dict, ocr, domain_name):
     is_submit_success = False
     if is_seat_assigned and (not config_dict["ocr_captcha"]["enable"] or is_captcha_sent):
         try:
+            # Baseline for the transition check below, taken before the click:
+            # kham often redirects to UTK0206 while the reply dialog is still
+            # being polled, and a baseline read after that never sees a change.
+            pre_submit_url = tab.target.url
+
             # 4.1: Click submit button - UTK0205 uses addShoppingCart() function
             result = await tab.evaluate('''
                 (function() {
@@ -3832,115 +4927,45 @@ async def nodriver_kham_seat_main(tab, config_dict, ocr, domain_name):
                 is_submit_success = result
 
             if is_submit_success:
-                debug.log("[KHAM SUBMIT] Order submitted successfully")
+                debug.log("[KHAM SUBMIT] Add-to-cart clicked, reading the reply dialog")
 
-                # 4.2: Wait for and close success dialog with improved logic + fallback
-                dialog_closed = False
+                # 4.2: Classify the reply. UTK0205 adds to cart over AJAX and kham
+                # answers with JavaScript that either redirects to UTK0206 or opens
+                # a dialog; same helper as the two submit paths in nodriver_kham_main.
+                dialog_result = await _handle_post_submit_dialog(tab, config_dict)
 
-                # Initial wait for dialog to appear (1.5 seconds)
-                await tab.sleep(1.5)
-                debug.log("[KHAM SUBMIT] Initial wait completed, now checking for dialog...")
+                if dialog_result == "error":
+                    # The helper cleared the captcha and kham issued a new image;
+                    # end the round so the next pass re-runs OCR right away.
+                    is_submit_success = False
+                    debug.log("[KHAM SUBMIT] Submit refused; captcha cleared, "
+                              "retrying on the next round")
+                else:
+                    # 4.3: Always check for page transition (fallback) - regardless of dialog detection
+                    # This is more reliable than waiting for dialog to close
+                    debug.log("[KHAM SUBMIT] Checking for page transition (fallback)...")
 
-                for i in range(16):  # 16 attempts * 0.5s = 8 seconds
-                    await tab.sleep(0.5)
-                    try:
-                        # Use JavaScript to check dialog and close (improved selectors)
-                        result = await tab.evaluate('''
-                            (function() {
-                                // Check if dialog exists (multiple selectors)
-                                const dialog = document.querySelector('div.ui-dialog');
-                                if (dialog) {
-                                    // Try multiple button selectors - be more specific
-                                    // Selector 1: Class-based (most specific)
-                                    let btn = document.querySelector('button.ui-button.ui-corner-all.ui-widget');
-                                    // Selector 2: Dialog buttonset
-                                    if (!btn) btn = document.querySelector('.ui-dialog-buttonset button');
-                                    // Selector 3: Any button in dialog
-                                    if (!btn) btn = document.querySelector('div.ui-dialog button');
+                    debug.log(f"[KHAM SUBMIT] URL before submit: {pre_submit_url}")
 
-                                    if (btn) {
-                                        // Click the button
-                                        btn.click();
-                                        return {found: true, clicked: true};
-                                    }
-                                    return {found: true, clicked: false};
-                                }
-                                return {found: false, clicked: false};
-                            })();
-                        ''')
+                    # Check if URL changed (maximum 15 seconds wait - more generous fallback)
+                    url_changed = False
+                    for i in range(30):  # 30 attempts * 0.5s = 15 seconds (extended from 10s)
+                        new_url = tab.target.url
+                        if new_url != pre_submit_url:
+                            debug.log(f"[KHAM SUBMIT] Page transitioned successfully")
+                            debug.log(f"[KHAM SUBMIT] New URL: {new_url}")
+                            url_changed = True
+                            break
+                        await tab.sleep(0.5)
 
-                        # Convert CDP format
-                        if isinstance(result, list) and len(result) == 2:
-                            result_dict = result[1].get('value', {}) if isinstance(result[1], dict) else {}
-                        else:
-                            result_dict = result if isinstance(result, dict) else {}
+                    if not url_changed:
+                        debug.log("[KHAM SUBMIT] URL did not change after submit")
+                        debug.log("[KHAM SUBMIT] Note: KHAM may not auto-redirect - this may be normal")
+                        debug.log("[KHAM SUBMIT] Proceeding anyway as submit button was clicked")
 
-                        dialog_found = result_dict.get('found', False)
-                        dialog_clicked = result_dict.get('clicked', False)
-
-                        debug.log(f"[KHAM SUBMIT] Dialog check #{i+1}: found={dialog_found}, clicked={dialog_clicked}")
-
-                        if dialog_found and dialog_clicked:
-                            debug.log("[KHAM SUBMIT] Dialog found and clicked via JavaScript")
-                            await tab.sleep(0.5)
-
-                            # Verify dialog actually closed (important for stability)
-                            verify_result = await tab.evaluate('''
-                                (function() {
-                                    const dialog = document.querySelector('div.ui-dialog');
-                                    return {exists: dialog !== null};
-                                })();
-                            ''')
-
-                            if isinstance(verify_result, list) and len(verify_result) == 2:
-                                verify_dict = verify_result[1].get('value', {}) if isinstance(verify_result[1], dict) else {}
-                            else:
-                                verify_dict = verify_result if isinstance(verify_result, dict) else {}
-
-                            if not verify_dict.get('exists', True):
-                                dialog_closed = True
-                                debug.log("[KHAM SUBMIT] Dialog close verified - dialog no longer exists")
-                                break
-                            else:
-                                debug.log("[KHAM SUBMIT] Dialog still exists after click attempt, retrying...")
-                        elif dialog_found and not dialog_clicked:
-                            debug.log("[KHAM SUBMIT] Dialog found but button click failed, retrying...")
-                        elif not dialog_found and i % 4 == 0:
-                            # Log periodically that we're still searching
-                            debug.log(f"[KHAM SUBMIT] Still searching for dialog... (attempt {i+1}/16)")
-
-                    except Exception as e:
-                        debug.log(f"[KHAM SUBMIT] Dialog check #{i+1} exception: {e}")
-
-                if not dialog_closed:
-                    debug.log("[KHAM SUBMIT] Dialog detection incomplete - will proceed with fallback URL check")
-
-                # 4.3: Always check for page transition (fallback) - regardless of dialog detection
-                # This is more reliable than waiting for dialog to close
-                debug.log("[KHAM SUBMIT] Checking for page transition (fallback)...")
-
-                current_url = tab.target.url
-                debug.log(f"[KHAM SUBMIT] Current URL: {current_url}")
-
-                # Check if URL changed (maximum 15 seconds wait - more generous fallback)
-                url_changed = False
-                for i in range(30):  # 30 attempts * 0.5s = 15 seconds (extended from 10s)
-                    await tab.sleep(0.5)
-                    new_url = tab.target.url
-                    if new_url != current_url:
-                        debug.log(f"[KHAM SUBMIT] Page transitioned successfully")
-                        debug.log(f"[KHAM SUBMIT] New URL: {new_url}")
-                        url_changed = True
-                        break
-
-                if not url_changed:
-                    debug.log("[KHAM SUBMIT] URL did not change after submit")
-                    debug.log("[KHAM SUBMIT] Note: KHAM may not auto-redirect - this may be normal")
-                    debug.log("[KHAM SUBMIT] Proceeding anyway as submit button was clicked")
-
-                # 4.4: Play sound if enabled
-                if config_dict["advanced"]["play_sound"]["order"]:
-                    play_sound_while_ordering(config_dict)
+                    # 4.4: Play sound if enabled
+                    if config_dict["advanced"]["play_sound"]["order"]:
+                        play_sound_while_ordering(config_dict)
 
         except Exception as exc:
             debug.log(f"[ERROR] KHAM submit exception: {exc}")
@@ -4003,7 +5028,7 @@ async def nodriver_udn_seat_auto_select(tab, config_dict):
                     if (style.includes('icon_chair_empty_1.gif')) {{
                         const title = seat.getAttribute('title');
                         if (title && title.includes('排') && title.includes('號')) {{
-                            // Parse seat info: {區域}-{排號}排-{座號}號
+                            // Parse seat info: {{區域}}-{{排號}}排-{{座號}}號
                             const parts = title.split('-');
                             if (parts.length >= 3) {{
                                 const areaName = parts[0];
@@ -4301,7 +5326,6 @@ async def nodriver_ticket_seat_type_auto_select(tab, config_dict, area_keyword_i
     [TESTED] 已完整測試 - 排除關鍵字支援 (FR-022)
     [TESTED] 已完整測試 - 三層關鍵字匹配邏輯
 
-    Reference: chrome_tixcraft.py Line 8957-9048
     使用 CDP DOMSnapshot 穿透 DOM 結構，避免 JavaScript 載入時機問題
     """
     # 函數開始檢查暫停 [T004修正]
@@ -4409,26 +5433,35 @@ async def nodriver_ticket_seat_type_auto_select(tab, config_dict, area_keyword_i
             debug.log("[TICKET SEAT TYPE] No ticket type buttons found")
             return False
 
-        # Step 4: Filter disabled buttons
-        enabled_buttons = [btn for btn in ticket_buttons if not btn['disabled']]
+        # Step 4: Filter disabled buttons, then apply keyword_exclude here so that
+        # keyword matching and the first-button fallback below share one clean
+        # candidate list -- an excluded seat type can never be auto-picked.
+        #
+        # Guard the empty text: is_row_match_keyword reports a match for empty
+        # text, so a button whose label could not be extracted would otherwise
+        # count as excluded and drop out of the first-button fallback too.
+        enabled_buttons = []
+        for btn in ticket_buttons:
+            if btn['disabled']:
+                continue
+            button_text = btn['text']
+            if button_text and util.reset_row_text_if_match_keyword_exclude(config_dict, button_text):
+                debug.log(f"[TICKET SEAT TYPE] Excluded by keyword_exclude: {button_text}")
+                continue
+            enabled_buttons.append(btn)
 
         debug.log(f"[TICKET SEAT TYPE] Found {len(enabled_buttons)} enabled button(s)")
 
         if len(enabled_buttons) == 0:
-            debug.log("[TICKET SEAT TYPE] All buttons are disabled")
+            debug.log("[TICKET SEAT TYPE] All buttons are disabled or excluded")
             return False
 
-        # Step 5: Match button using keyword and exclusion logic
+        # Step 5: Match button using keyword logic
         matched_button = None
 
         for button in enabled_buttons:
             button_text = button['text']
             if not button_text:
-                continue
-
-            # Check exclusion keywords from config
-            if util.reset_row_text_if_match_keyword_exclude(config_dict, button_text):
-                debug.log(f"[TICKET SEAT TYPE] Excluded by keyword_exclude: {button_text}")
                 continue
 
             # Keyword matching logic
@@ -4563,11 +5596,12 @@ async def nodriver_ticket_seat_type_auto_select(tab, config_dict, area_keyword_i
 
 async def _analyze_seat_quality(tab, config_dict):
     """
-    分析座位品質並篩選候選排/列
-    職責: 偵測舞台方向、分析座位品質、排優先度排序
-    行數: ~32 行
+    偵測舞台方向並收集可用座位
+    職責: 讀取舞台方向圖示、列出可選座位的 title（評分與排序由 _find_best_seats_in_row 負責）
 
-    Returns: dict 包含舞台方向、座位資訊、品質評分
+    Returns: dict {'direction': 'up'|'down'|'left'|'right',
+                   'availableSeats': 可用座位 title 列表,
+                   'totalSeats': 可用座位數}；JS 結果非 dict 時回傳 {}
     """
     ticket_number = config_dict["ticket_number"]
     allow_non_adjacent = config_dict["advanced"]["disable_adjacent_seat"]
@@ -4647,7 +5681,6 @@ async def _find_best_seats_in_row(tab, seat_analysis, config_dict):
     """
     在候選排/列中尋找最佳座位組合
     職責: 分組座位、分析品質、排優先度排序、搜尋最佳組合
-    行數: ~35 行
 
     Args: seat_analysis 來自 _analyze_seat_quality 的結果
     Returns: dict 包含選定的座位集合
@@ -5105,7 +6138,6 @@ async def _execute_seat_selection(tab, seats_to_click, config_dict):
     """
     執行座位點擊操作
     職責: 驗證座位、點擊座位、回報結果
-    行數: ~48 行
 
     【修復 BUG-001】使用演算法選定的座位 title 列表而非簡單取前 N 個
     問題：原邏輯忽略 seats_to_click 參數，導致選到不連續座位
@@ -5328,7 +6360,7 @@ async def nodriver_ticket_seat_auto_select(tab, config_dict):
     Reference: docs/02-development/ticket_seat_selection_algorithm.md
 
     [T005 重構] 分解為 3 個子函數協調器
-    - _analyze_seat_quality(): 分析座位品質
+    - _analyze_seat_quality(): 偵測舞台方向、收集可用座位
     - _find_best_seats_in_row(): 尋找最佳座位
     - _execute_seat_selection(): 執行座位點擊
     """
@@ -5371,7 +6403,6 @@ async def nodriver_ticket_seat_main(tab, config_dict, ocr, domain_name):
     [TESTED] 已完整測試 - 主流程協調驗證
     [TESTED] 已完整測試 - 票別->座位->驗證碼->提交
 
-    Reference: chrome_tixcraft.py Line 9156-9206
     """
     # 函數開始檢查暫停 [T004修正]
     if await check_and_handle_pause(config_dict):
@@ -5695,8 +6726,7 @@ async def nodriver_ticket_allow_not_adjacent_seat(tab, config_dict):
 
     [TESTED] 已完整測試 - 非連續座位許可
 
-    Reference: chrome_tixcraft.py Line 9209-9228
-    Similar to: nodriver_check_checkbox_enhanced (Line 302)
+    Similar to: nodriver_check_checkbox_enhanced in nodriver_common.py
     """
     # 函數開始檢查暫停 [T004修正]
     if await check_and_handle_pause(config_dict):
@@ -5732,21 +6762,18 @@ async def nodriver_ticket_allow_not_adjacent_seat(tab, config_dict):
 async def nodriver_ticket_switch_to_auto_seat(tab):
     """
     切換到自動選座模式
-    Reference: chrome_tixcraft.py Line 9268-9304
     """
     is_switch_to_auto_seat = False
 
     try:
-        # Find switch button (same selector as Chrome version)
+        # Find switch button (input with value BUY_TYPE_2)
         btn = await tab.query_selector('input[value="BUY_TYPE_2"]')
 
         if btn:
             # Check if already selected
-            is_checked = await tab.evaluate('''
-                (function(elem) {
-                    return elem.checked === true;
-                })(arguments[0])
-            ''', btn)
+            # Element.apply, not tab.evaluate(script, element): Tab.evaluate's
+            # second positional argument is await_promise, not a script argument.
+            is_checked = await btn.apply('(elem) => elem.checked === true')
 
             if not is_checked:
                 # Not selected, click it
@@ -5756,9 +6783,7 @@ async def nodriver_ticket_switch_to_auto_seat(tab):
                 except Exception:
                     # Fallback: use JavaScript to force click
                     try:
-                        await tab.evaluate('''
-                            (function(elem) { elem.click(); })(arguments[0])
-                        ''', btn)
+                        await btn.apply('(elem) => elem.click()')
                         is_switch_to_auto_seat = True
                     except:
                         pass

@@ -10,8 +10,10 @@ import json
 import random
 import re
 import time
+import urllib.parse
 
 from zendriver import cdp
+from zendriver.core.keys import SpecialKeys
 
 import util
 from nodriver_common import (
@@ -20,6 +22,7 @@ from nodriver_common import (
     send_discord_notification,
     send_telegram_notification,
     CONST_FROM_TOP_TO_BOTTOM,
+    CONST_MAXBOT_ANSWER_ONLINE_FILE,
 )
 
 __all__ = [
@@ -126,15 +129,75 @@ HKTICKETING_DATE_SOLDOUT_KEYWORDS = [
     " Exhausted",
     "No Longer On Sale"
 ]
+# Type02 sellTicket submit button labels, taken from the site i18n dictionary
+# window["maizuo-international-hkt"] (zh_TW / zh_CN / en_US):
+#   mz_next_step            -> seatType 1 events (下一步)
+#   mz-detail-buyNow        -> no-seat events, e.g. standing / festival (立即購買)
+#   mz-detail-selectSeatBuy -> events allowing self seat selection
+# "Add to cart" (mz-detail-addCart) is intentionally excluded.
+CONST_HKTICKETING_TYPE02_SUBMIT_TEXTS = [
+    "下一步", "Next",
+    "立即購買", "立即购买", "Buy Now",
+    "購買自行選位", "购买自行选位", "Select Seats to Purchase",
+]
+
+# Type02 event page modal: besides button.defaultOkBtn, only click buttons whose
+# whole label (trimmed, lowercased) is one of these. Never leave/cancel/confirm,
+# since a waiting-room modal may offer those.
+CONST_HKTICKETING_TYPE02_MODAL_OK_TEXTS = [
+    "知悉並同意", "知悉并同意", "同意", "我知道了",
+    "agree", "i agree", "acknowledge and agree", "got it",
+]
+
 HKTICKETING_DATE_SOLDOUT_KEYWORDS_ZH = [
     "Exhausted",
     "No Longer On Sale"
 ]
 
+# Type02 waiting room route (mz-web p__waitingRoom). The page polls its own queue
+# status and replaces itself with selectTicket once qualified. Reloading it sends
+# /api/waitingRoom/quit and drops the queue position, so the bot stays idle there.
+CONST_HKTICKETING_TYPE02_WAITINGROOM_ROUTE = "#/waitingRoom"
+CONST_HKTICKETING_TYPE02_WAITINGROOM_PATH = "/waitingRoom"
+
+
+def get_hkticketing_type02_waitingroom_return_url(url):
+    """
+    Return the waiting room URL to resume after login, or "" when the login page
+    was not reached from the waiting room.
+
+    The site sends a logged-out waiting room visitor to
+    #/login/account?loginBefore=<double-encoded /waitingRoom?projectId=...>.
+    Only a /waitingRoom path is accepted, rebuilt on the current site, so the
+    parameter cannot redirect anywhere else.
+    """
+    if not url or "#" not in url:
+        return ""
+    base, _, fragment = url.partition("#")
+    query = fragment.partition("?")[2]
+    values = urllib.parse.parse_qs(query).get("loginBefore", [])
+    if not values:
+        return ""
+
+    path = values[0]
+    for _ in range(3):
+        decoded = urllib.parse.unquote(path)
+        if decoded == path:
+            break
+        path = decoded
+
+    is_waitingroom_path = (
+        path == CONST_HKTICKETING_TYPE02_WAITINGROOM_PATH
+        or path.startswith(CONST_HKTICKETING_TYPE02_WAITINGROOM_PATH + "?")
+    )
+    has_unsafe_char = any(ch in path for ch in ("#", "\\", " ", "\t", "\n")) or "//" in path
+    if not is_waitingroom_path or has_unsafe_char:
+        return ""
+    return f"{base}#{path}"
+
 async def nodriver_hkticketing_login(tab, account, password, config_dict=None):
     """
     HKTicketing auto login
-    Reference: chrome_tixcraft.py hkticketing_login (line 5661-5733)
     """
     ret = False
     debug = util.create_debug_logger(config_dict)
@@ -254,7 +317,7 @@ async def nodriver_hkticketing_login(tab, account, password, config_dict=None):
             debug.log(f"[HKTICKETING LOGIN] Login button click error: {exc}")
             # Fallback: try pressing Enter on password field
             try:
-                await el_pass.send_keys(Keys.ENTER)
+                await el_pass.send_keys(SpecialKeys.ENTER)
                 ret = True
                 debug.log("[HKTICKETING LOGIN] Fallback: pressed Enter key")
             except Exception as exc2:
@@ -263,7 +326,7 @@ async def nodriver_hkticketing_login(tab, account, password, config_dict=None):
         # No login button found, try pressing Enter
         debug.log("[HKTICKETING LOGIN] Login button not found, trying Enter key")
         try:
-            await el_pass.send_keys(Keys.ENTER)
+            await el_pass.send_keys(SpecialKeys.ENTER)
             ret = True
             debug.log("[HKTICKETING LOGIN] Pressed Enter key as fallback")
         except Exception as exc:
@@ -275,7 +338,6 @@ async def nodriver_hkticketing_login(tab, account, password, config_dict=None):
 async def nodriver_hkticketing_accept_cookie(tab):
     """
     Close cookie consent popup
-    Reference: chrome_tixcraft.py hkticketing_accept_cookie (line 7460-7497)
     """
     try:
         el_close = await tab.query_selector('#closepolicy_new')
@@ -287,7 +349,6 @@ async def nodriver_hkticketing_accept_cookie(tab):
 async def nodriver_hkticketing_date_buy_button_press(tab, config_dict=None):
     """
     Click buy button on date selection page and wait for URL change
-    Reference: chrome_tixcraft.py hkticketing_date_buy_button_press (line 7498-7533)
     """
     debug = util.create_debug_logger(config_dict)
 
@@ -360,7 +421,6 @@ async def nodriver_hkticketing_date_buy_button_press(tab, config_dict=None):
 async def nodriver_hkticketing_date_assign(tab, config_dict):
     """
     Date assignment core logic
-    Reference: chrome_tixcraft.py hkticketing_date_assign (line 7534-7679)
 
     Returns:
         Tuple[bool, bool, List]:
@@ -538,7 +598,6 @@ async def nodriver_hkticketing_date_assign(tab, config_dict):
 async def nodriver_hkticketing_date_password_input(tab, config_dict, fail_list):
     """
     Handle password protected date selection page
-    Reference: chrome_tixcraft.py hkticketing_date_password_input (line 7681-7736)
 
     Returns:
         Tuple[bool, List[str]]:
@@ -558,22 +617,22 @@ async def nodriver_hkticketing_date_password_input(tab, config_dict, fail_list):
     if el_password:
         is_password_appear = True
 
-        user_guess_string = config_dict["advanced"]["user_guess_string"]
-        if len(user_guess_string) > 0:
-            answer_list = user_guess_string.split(",")
+        # stored as JSON ("a","b") by the settings page, so split(',') keeps the quotes
+        answer_list = util.get_answer_list_from_user_guess_string(config_dict, CONST_MAXBOT_ANSWER_ONLINE_FILE)
+        if len(answer_list) > 0:
             for answer_item in answer_list:
                 answer_item = answer_item.strip()
                 if answer_item in fail_list:
-                    debug.log("[HKTICKETING PASSWORD] Skip failed password:", answer_item)
+                    debug.log("[HKTICKETING PASSWORD] Skip failed password")
                     continue
 
                 # Try this password
                 try:
                     await el_password.click()
                     await el_password.send_keys(answer_item)
-                    await el_password.send_keys(Keys.ENTER)
+                    await el_password.send_keys(SpecialKeys.ENTER)
 
-                    debug.log("[HKTICKETING PASSWORD] Tried password:", answer_item)
+                    debug.log("[HKTICKETING PASSWORD] Password input completed")
 
                     # Add to fail list (will be removed if successful)
                     if answer_item not in fail_list:
@@ -587,7 +646,6 @@ async def nodriver_hkticketing_date_password_input(tab, config_dict, fail_list):
 async def nodriver_hkticketing_date_auto_select(tab, config_dict, fail_list):
     """
     Date auto select integration function
-    Reference: chrome_tixcraft.py hkticketing_date_auto_select (line 7738-7821)
 
     Returns:
         Tuple[bool, List[str]]:
@@ -615,8 +673,9 @@ async def nodriver_hkticketing_date_auto_select(tab, config_dict, fail_list):
         if auto_reload_coming_soon_page:
             debug.log("[HKTICKETING DATE] Page not ready, reloading...")
 
-            if config_dict["advanced"]["auto_reload_page_interval"] > 0:
-                await asyncio.sleep(config_dict["advanced"]["auto_reload_page_interval"])
+            reload_interval = util.get_reload_interval(config_dict)
+            if reload_interval > 0:
+                await asyncio.sleep(reload_interval)
 
             try:
                 await tab.reload()
@@ -628,7 +687,6 @@ async def nodriver_hkticketing_date_auto_select(tab, config_dict, fail_list):
 async def nodriver_hkticketing_area_auto_select(tab, config_dict, area_keyword_item):
     """
     Area auto select
-    Reference: chrome_tixcraft.py hkticketing_area_auto_select (line 7822-7961)
 
     Returns:
         Tuple[bool, bool]:
@@ -700,7 +758,7 @@ async def nodriver_hkticketing_area_auto_select(tab, config_dict, area_keyword_i
         return is_need_refresh, is_price_assign_by_bot
 
     # Filter available areas - get all info in one JS call
-    formated_area_list = []  # List of (element, text) tuples for NoDriver
+    formated_area_list = []  # List of (element, row_text, idx) tuples
     import json
     try:
         # Get all area info in single JavaScript call
@@ -751,7 +809,7 @@ async def nodriver_hkticketing_area_auto_select(tab, config_dict, area_keyword_i
                     continue
 
                 if idx < len(area_list):
-                    # Store tuple of (element, text, index) for NoDriver keyword matching
+                    # Store tuple of (element, text, index) for keyword matching
                     formated_area_list.append((area_list[idx], row_text, idx))
                     debug.log(f"[HKTICKETING AREA] Added to list: idx={idx}, text={row_text[:40]}")
         else:
@@ -765,7 +823,7 @@ async def nodriver_hkticketing_area_auto_select(tab, config_dict, area_keyword_i
         is_need_refresh = True
         return is_need_refresh, is_price_assign_by_bot
 
-    # Match by keyword - same logic as Chrome version (line 7893-7934)
+    # Match by keyword
     matched_blocks = []
     matched_index = -1
 
@@ -783,7 +841,7 @@ async def nodriver_hkticketing_area_auto_select(tab, config_dict, area_keyword_i
         if len(matched_blocks) == 0:
             matched_blocks = [item[0] for item in formated_area_list]
     else:
-        # Parse keyword - use json.loads to properly handle quoted strings (same as util.py:1390)
+        # Parse keyword - use json.loads to properly handle quoted strings (same as util.parse_keyword_string_to_array)
         # Input format: "AAA","BBB CC","VIP 2" -> ['AAA', 'BBB CC', 'VIP 2']
         keyword_sets = util.parse_keyword_string_to_array(area_keyword_item)
         if not keyword_sets:
@@ -806,7 +864,6 @@ async def nodriver_hkticketing_area_auto_select(tab, config_dict, area_keyword_i
                 normalized_text = util.format_keyword_string(row_text)
 
                 # AND logic within keyword set (space-separated keywords)
-                # Same as Chrome version line 7920-7925
                 keyword_parts = keyword_set.split(' ')
                 is_match = True
                 for kw in keyword_parts:
@@ -865,7 +922,6 @@ async def nodriver_hkticketing_area_auto_select(tab, config_dict, area_keyword_i
 async def nodriver_hkticketing_ticket_number_auto_select(tab, config_dict):
     """
     Auto select ticket number
-    Reference: chrome_tixcraft.py hkticketing_ticket_number_auto_select (line 7962-7966)
     """
     debug = util.create_debug_logger(config_dict)
     ticket_number = config_dict["ticket_number"]
@@ -913,7 +969,6 @@ async def nodriver_hkticketing_ticket_number_auto_select(tab, config_dict):
 async def nodriver_hkticketing_ticket_delivery_option(tab, config_dict=None):
     """
     Select ticket delivery option
-    Reference: chrome_tixcraft.py hkticketing_ticket_delivery_option (line 8024-8063)
     """
     debug = util.create_debug_logger(config_dict)
 
@@ -953,7 +1008,6 @@ async def nodriver_hkticketing_ticket_delivery_option(tab, config_dict=None):
 async def nodriver_hkticketing_next_button_press(tab, config_dict=None):
     """
     Click next button and wait for URL change
-    Reference: chrome_tixcraft.py hkticketing_next_button_press (line 7979-8001)
     """
     debug = util.create_debug_logger(config_dict)
 
@@ -1017,7 +1071,6 @@ async def nodriver_hkticketing_next_button_press(tab, config_dict=None):
 async def nodriver_hkticketing_go_to_payment(tab, config_dict=None):
     """
     Click go to payment button and wait for URL change
-    Reference: chrome_tixcraft.py hkticketing_go_to_payment (line 8002-8023)
     """
     debug = util.create_debug_logger(config_dict)
 
@@ -1064,7 +1117,6 @@ async def nodriver_hkticketing_go_to_payment(tab, config_dict=None):
 async def nodriver_hkticketing_hide_tickets_blocks(tab):
     """
     Hide unnecessary page blocks
-    Reference: chrome_tixcraft.py hkticketing_hide_tickets_blocks (line 8064-8098)
     """
     try:
         await tab.evaluate('''
@@ -1222,7 +1274,7 @@ async def nodriver_hkticketing_type02_login(tab, config_dict):
     """
     debug = util.create_debug_logger(config_dict)
 
-    # Get account credentials (password already decrypted in settings.py)
+    # Get account credentials (password is read as stored in the settings)
     hkticketing_account = config_dict["accounts"]["hkticketing_account"].strip()
     hkticketing_password = config_dict["accounts"]["hkticketing_password"].strip()
 
@@ -1371,26 +1423,24 @@ async def nodriver_hkticketing_type02_dismiss_modal(tab, config_dict=None):
     try:
         result = await tab.evaluate('''
             (function() {
-                // Try multiple selectors for modal button
-                var selectors = [
-                    'div.modalAndDrawerFooter > div > button',
-                    'div.modalAndDrawerFooter button',
-                    '.bui-modal button',
-                    '.modalAndDrawer___MMXN3 button'
-                ];
-
-                for (var i = 0; i < selectors.length; i++) {
-                    var btn = document.querySelector(selectors[i]);
-                    if (btn && btn.offsetParent !== null) {
-                        // Scroll button into view first (needed for English version)
-                        btn.scrollIntoView({ behavior: 'instant', block: 'center' });
-                        btn.click();
-                        return { success: true, selector: selectors[i] };
-                    }
+                const okTexts = %s;
+                const buttons = document.querySelectorAll(
+                    '.bui-modal button, div.modalAndDrawerFooter button, [class*="modalAndDrawer___"] button'
+                );
+                for (const btn of buttons) {
+                    if (btn.disabled || btn.offsetParent === null) continue;
+                    const text = (btn.innerText || '').trim();
+                    const isOk = btn.classList.contains('defaultOkBtn') ||
+                        okTexts.includes(text.toLowerCase());
+                    if (!isOk) continue;
+                    // Scroll button into view first (needed for English version)
+                    btn.scrollIntoView({ behavior: 'instant', block: 'center' });
+                    btn.click();
+                    return { success: true, selector: text };
                 }
-                return { success: false, error: 'no modal button found' };
+                return { success: false, error: 'no acknowledge button found' };
             })();
-        ''')
+        ''' % json.dumps(CONST_HKTICKETING_TYPE02_MODAL_OK_TEXTS, ensure_ascii=False))
 
         # Handle case where evaluate returns a list instead of dict
         if isinstance(result, list) and len(result) > 0:
@@ -1603,7 +1653,6 @@ async def nodriver_hkticketing_type02_date_assign(tab, config_dict):
                     debug.log(f"[HKTICKETING TYPE02 DATE] Selected date does not match keyword, will select target date")
             elif selected_date_text and len(date_keyword) == 0:
                 # No keyword = any date is acceptable. Keep current selection unconditionally.
-                # Matches Type01 area "already selected" pattern (line 21279-21298).
                 is_date_assigned = True
                 debug.log(f"[HKTICKETING TYPE02 DATE] No keyword, keeping current selection: {selected_date_text}")
 
@@ -1712,12 +1761,15 @@ async def nodriver_hkticketing_type02_area_auto_select(tab, config_dict, area_ke
                     var textEl = item.querySelector('span.ticketInfoContainer___dLjRV span');
                     var text = textEl ? textEl.innerText.trim() : '';
                     var isDisabled = item.className.includes('disableClass');
+                    // Checked price carries reminderStyle___*; clicking it again unchecks it
+                    var isChecked = item.className.includes('reminderStyle');
                     var signEl = item.querySelector('div.sign___gTvXe');
                     var status = signEl ? signEl.innerText.trim() : '';
                     results.push({
                         index: i,
                         text: text,
                         isDisabled: isDisabled,
+                        isChecked: isChecked,
                         status: status
                     });
                 }
@@ -1798,6 +1850,14 @@ async def nodriver_hkticketing_type02_area_auto_select(tab, config_dict, area_ke
             if not matched_blocks:
                 is_need_refresh = True
                 return is_need_refresh, is_area_assigned
+
+            # Price items toggle on click: keep an already-checked matching price
+            matched_ids = {id(element) for element in matched_blocks}
+            for element, row_text, idx in formated_list:
+                if areas_data[idx].get('isChecked') and id(element) in matched_ids:
+                    debug.log(f"[HKTICKETING TYPE02 AREA] Already checked, keeping: {row_text}")
+                    is_area_assigned = True
+                    return is_need_refresh, is_area_assigned
 
             # Select target
             target = util.get_target_item_from_matched_list(matched_blocks, auto_select_mode)
@@ -1922,24 +1982,37 @@ async def nodriver_hkticketing_type02_next_button_press(tab, config_dict=None):
     is_button_clicked = False
 
     try:
-        # Find button containing "下一步" text
-        button_clicked = await tab.evaluate('''
+        # Label varies by event type (下一步 / 立即購買 / 購買自行選位). Search the
+        # bottom bar buttons first, then every button; within each pass, labels
+        # are tried in CONST_HKTICKETING_TYPE02_SUBMIT_TEXTS order, not DOM order.
+        result = await tab.evaluate('''
             (function() {
-                var buttons = document.querySelectorAll('button');
-                for (var i = 0; i < buttons.length; i++) {
-                    var btn = buttons[i];
-                    if (btn.innerText.includes('下一步') || btn.innerText.includes('Next')) {
-                        btn.click();
-                        return true;
+                const submitTexts = %s;
+                const isUsable = (btn) => !btn.disabled && btn.offsetParent !== null;
+                const pick = (buttons, via) => {
+                    const usable = Array.from(buttons).filter(isUsable);
+                    for (const label of submitTexts) {
+                        const needle = label.toLowerCase();
+                        const btn = usable.find((b) => (b.innerText || '').trim().toLowerCase().includes(needle));
+                        if (btn) {
+                            const text = (btn.innerText || '').trim();
+                            btn.click();
+                            return { clicked: true, text: text, via: via };
+                        }
                     }
-                }
-                return false;
+                    return null;
+                };
+                return pick(document.querySelectorAll(
+                    '[class*="btnWrapper___"] button, [class*="confirmWrap___"] button'
+                ), 'bar') || pick(document.querySelectorAll('button'), 'text') || { clicked: false };
             })();
-        ''')
+        ''' % json.dumps(CONST_HKTICKETING_TYPE02_SUBMIT_TEXTS, ensure_ascii=False))
 
-        if button_clicked:
+        if isinstance(result, dict) and result.get('clicked'):
             is_button_clicked = True
-            debug.log("[HKTICKETING TYPE02] Next button clicked")
+            debug.log(f"[HKTICKETING TYPE02] Submit button clicked: {result.get('text')} via {result.get('via')}")
+        else:
+            debug.log("[HKTICKETING TYPE02] Submit button not found or disabled")
 
     except Exception as exc:
         debug.log(f"[HKTICKETING TYPE02] Next button error: {exc}")
@@ -2276,7 +2349,6 @@ async def nodriver_hkticketing_type02_confirm_order(tab, config_dict):
 async def nodriver_hkticketing_performance(tab, config_dict, domain_name):
     """
     Ticket selection page integration flow
-    Reference: chrome_tixcraft.py hkticketing_performance (line 8099-8172)
     """
     debug = util.create_debug_logger(config_dict)
 
@@ -2310,7 +2382,6 @@ async def nodriver_hkticketing_performance(tab, config_dict, domain_name):
 async def nodriver_hkticketing_escape_robot_detection(tab, url):
     """
     Check for robot detection iframe
-    Reference: chrome_tixcraft.py hkticketing_escape_robot_detection (line 8173-8200)
     """
     robot_detection = False
 
@@ -2327,7 +2398,6 @@ async def nodriver_hkticketing_escape_robot_detection(tab, url):
 async def nodriver_hkticketing_url_redirect(tab, url, config_dict):
     """
     Handle URL redirect for queue and error pages
-    Reference: chrome_tixcraft.py hkticketing_url_redirect (line 8201-8262)
     """
     debug = util.create_debug_logger(config_dict)
     is_redirected = False
@@ -2353,8 +2423,9 @@ async def nodriver_hkticketing_url_redirect(tab, url, config_dict):
             except Exception as exc:
                 pass
 
-            if config_dict["advanced"]["auto_reload_page_interval"] > 0:
-                await asyncio.sleep(config_dict["advanced"]["auto_reload_page_interval"])
+            reload_interval = util.get_reload_interval(config_dict)
+            if reload_interval > 0:
+                await asyncio.sleep(reload_interval)
 
             if is_redirected:
                 break
@@ -2388,7 +2459,6 @@ async def nodriver_hkticketing_url_redirect(tab, url, config_dict):
 async def nodriver_hkticketing_content_refresh(tab, url, config_dict):
     """
     Handle content error and refresh page
-    Reference: chrome_tixcraft.py hkticketing_content_refresh (line 8264-8343)
     """
     debug = util.create_debug_logger(config_dict)
     is_redirected = False
@@ -2429,15 +2499,15 @@ async def nodriver_hkticketing_content_refresh(tab, url, config_dict):
             except Exception as exc:
                 pass
 
-            if config_dict["advanced"]["auto_reload_page_interval"] > 0:
-                await asyncio.sleep(config_dict["advanced"]["auto_reload_page_interval"])
+            reload_interval = util.get_reload_interval(config_dict)
+            if reload_interval > 0:
+                await asyncio.sleep(reload_interval)
 
     return is_redirected
 
 async def nodriver_hkticketing_travel_iframe(tab, config_dict):
     """
     Traverse iframes for error detection
-    Reference: chrome_tixcraft.py hkticketing_travel_iframe (line 8345-8400)
     """
     debug = util.create_debug_logger(config_dict)
     is_redirected = False
@@ -2486,10 +2556,37 @@ async def nodriver_hkticketing_travel_iframe(tab, config_dict):
 
     return is_redirected
 
+async def _hkticketing_type02_return_to_waitingroom(tab, return_url, debug):
+    """After login, go back to the waiting room unless the site already did.
+
+    Opening the waiting room again while already in it reloads the page, which
+    sends /api/waitingRoom/quit and drops the queue position. So navigate only
+    when the current location is known and is not the waiting room.
+    """
+    try:
+        current_url = str(await asyncio.wait_for(
+            asyncio.shield(tab.evaluate('window.location.href')), 5))
+    except Exception:
+        # zendriver's cached target URL, no CDP round trip
+        current_url = str(getattr(tab, "url", "") or "")
+    if CONST_HKTICKETING_TYPE02_WAITINGROOM_ROUTE in current_url:
+        debug.log("[HKTICKETING TYPE02] Site already returned to the waiting room")
+        return False
+    if not current_url:
+        debug.log("[HKTICKETING TYPE02] Location unknown after login, not navigating")
+        return False
+    try:
+        await tab.get(return_url)
+    except Exception as exc:
+        debug.log(f"[HKTICKETING TYPE02] Return to the waiting room failed: {exc}")
+        return False
+    debug.log("[HKTICKETING TYPE02] Returning to the waiting room after login")
+    return True
+
+
 async def nodriver_hkticketing_main(tab, url, config_dict):
     """
     HKTicketing platform main flow control function
-    Reference: chrome_tixcraft.py hkticketing_main logic (line 8400-8461)
     """
     if not _state:
         _state.update({
@@ -2501,6 +2598,16 @@ async def nodriver_hkticketing_main(tab, url, config_dict):
         })
 
     debug = util.create_debug_logger(config_dict)
+
+    # Type02 waiting room: the site polls the queue and redirects to selectTicket
+    # by itself. Any reload or navigation sends /api/waitingRoom/quit and loses
+    # the queue position, so return before the redirect / refresh / iframe
+    # handlers below get a chance to touch the page.
+    if 'hkt.hkticketing.com' in url and CONST_HKTICKETING_TYPE02_WAITINGROOM_ROUTE in url:
+        if _state.get("waitingroom_url") != url:
+            _state["waitingroom_url"] = url
+            debug.log("[HKTICKETING TYPE02] Waiting room detected, staying idle until the site redirects")
+        return tab
 
     # Handle URL redirect (queue pages, error pages)
     is_redirected = await nodriver_hkticketing_url_redirect(tab, url, config_dict)
@@ -2539,7 +2646,7 @@ async def nodriver_hkticketing_main(tab, url, config_dict):
             await asyncio.sleep(1.0)
             return tab
 
-    # Type 02 Login Page - set session via localStorage
+    # Type 02 Login Page - fill login form, then wait for user to solve captcha
     is_type02_login_page = False
     if is_type02_site and '#/login' in url:
         is_type02_login_page = True
@@ -2547,11 +2654,21 @@ async def nodriver_hkticketing_main(tab, url, config_dict):
     if is_type02_login_page:
         debug.log("[HKTICKETING] Type 02 Login page detected")
 
+        # Read before login: the login page URL carries loginBefore
+        waitingroom_return_url = get_hkticketing_type02_waitingroom_return_url(url)
+
         # Semi-automatic login: auto-fill account/password, wait for user to complete captcha
         login_success = await nodriver_hkticketing_type02_login(tab, config_dict)
         if login_success:
-            # Redirect to homepage after successful login
             await asyncio.sleep(0.5)
+
+            # Session dropped while queuing: go back to the waiting room instead of
+            # the homepage, which would re-join the queue from the event page
+            if waitingroom_return_url:
+                await _hkticketing_type02_return_to_waitingroom(tab, waitingroom_return_url, debug)
+                return tab
+
+            # Redirect to homepage after successful login
             homepage = config_dict.get("homepage", "").strip()
             if homepage and 'hkt.hkticketing.com' in homepage:
                 await tab.get(homepage)

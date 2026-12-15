@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 import traceback
+import urllib.parse
 
 from zendriver import cdp
 from zendriver.core.config import Config
@@ -28,11 +29,12 @@ except Exception:
 
 # ===== Constants =====
 
-CONST_APP_VERSION = "TicketsHunter (2026.06.03)"
+CONST_APP_VERSION = "TicketsHunter (2026.12.05)"
 
 CONST_MAXBOT_ANSWER_ONLINE_FILE = "MAXBOT_ONLINE_ANSWER.txt"
 CONST_MAXBOT_CONFIG_FILE = "settings.json"
 CONST_MAXBOT_INT28_FILE = "MAXBOT_INT28_IDLE.txt"
+CONST_MAXBOT_INT28_QUIT_FILE = "MAXBOT_INT28_QUIT.txt"
 CONST_MAXBOT_LAST_URL_FILE = "MAXBOT_LAST_URL.txt"
 CONST_MAXBOT_QUESTION_FILE = "MAXBOT_QUESTION.txt"
 
@@ -45,17 +47,37 @@ CONST_OCR_CAPTCH_IMAGE_SOURCE_CANVAS = "canvas"
 
 CONST_WEBDRIVER_TYPE_NODRIVER = "nodriver"
 CONST_CHROME_FAMILY = ["chrome","edge","brave"]
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
 
 # ===== Cloudflare bypass settings =====
 # "auto"   - auto silent mode (recommended for daily use)
 # "debug"  - verbose processing output, for debugging
-# "manual" - detect and prompt only, no auto handling
-# "off"    - completely disable Cloudflare bypass
+# No other value is implemented; anything else behaves like "auto".
 CLOUDFLARE_BYPASS_MODE = "auto"
 CLOUDFLARE_MAX_RETRY = 3         # max retry count
 CLOUDFLARE_WAIT_TIME = 3         # wait time after each attempt (seconds)
 CLOUDFLARE_ENABLE_EXPERT_MODE = False  # True enables more aggressive browser args
+
+# Horizontal position of the Turnstile checkbox within its iframe, as a
+# fraction of the widget width, vertically centered. Measured from the iframe
+# box model, never from the .cf-turnstile element -- that container can be the
+# full width of the surrounding form. A ratio rather than a fixed pixel offset
+# keeps the click on the box if Cloudflare ever ships a different widget size;
+# this is the value zendriver's own verify_cf uses.
+CONST_TURNSTILE_CHECKBOX_X_RATIO = 0.15
+
+# Waiting for the token an embedded Turnstile writes into the page after a
+# successful click. Cloudflare usually answers within 0.5-3s; 6s covers a slow
+# round while still leaving room for the outer retry loop. The interval is the
+# upper bound on how long a solved challenge goes unnoticed, which matters
+# during an on-sale, so it stays well under half a second.
+CLOUDFLARE_TOKEN_WAIT = 6
+CLOUDFLARE_TOKEN_POLL = 0.25
+
+# Shortest string accepted as a real Turnstile token. Unsolved widgets hold an
+# empty value and a real token runs to hundreds of characters, so anything in
+# between is a leftover rather than a pass.
+CONST_TURNSTILE_MIN_TOKEN_LENGTH = 20
 
 
 # ===== OCR Factory =====
@@ -98,6 +120,29 @@ def create_universal_ocr(config_dict):
 
 CONST_TIXCRAFT_TM_MODEL_PATH = "assets/model/tixcraft_tm"
 CONST_DEFAULT_UNIVERSAL_PATH = "assets/model/universal"
+# UTK RWD ticketing sites (中職 teams + basketball teams on the same system),
+# keyed by host. Defined here rather than in platforms/kham.py, which imports it,
+# because the OCR pick below needs the hosts and nodriver_common must not import
+# platforms. Their 4-char uppercase captcha reads 1/16 with the universal model
+# and 16/16 with the ddddocr builtin model (issue #446). cookie_prefix picks the
+# cookies taken from accounts.cpbl_cookie for that host, so one pasted string
+# never hands one team's session cookies to another team's site.
+CONST_UTK_RWD_TENANTS = {
+    "tix.ctbcsports.com": {"cookie_prefix": "CTBC_"},       # 中信兄弟 (+ /DEA 中信特攻)
+    "tix.wdragons.com": {"cookie_prefix": "WDRAGONS|"},     # 味全龍
+    "guardians.fami.life": {"cookie_prefix": "FBGUARDIANS|"},  # 富邦悍將
+    "tix.fubonbraves.com": {"cookie_prefix": "FUBONBRAVES|"},  # 臺北富邦勇士 (PLG)
+}
+
+
+def _url_hostname(url):
+    """Lowercase hostname of a URL ("" if none); a bare "host/path" is accepted."""
+    text = (url or "").strip()
+    try:
+        return urllib.parse.urlsplit(text if "//" in text else "//" + text).hostname or ""
+    except ValueError:
+        return ""
+
 
 def create_ocr_for_platform(config_dict):
     """Create the best OCR instance for the current platform.
@@ -106,7 +151,8 @@ def create_ocr_for_platform(config_dict):
     1. use_universal=False -> None (ddddocr fallback in caller)
     2. User custom path (not the default) -> use user's path
     3. tixcraft / ticketmaster / indievox homepage -> try tixcraft_tm model
-    4. Fallback -> universal model
+    4. UTK RWD homepage (CPBL / basketball teams) -> ddddocr builtin model
+    5. Fallback -> universal model
     """
     ocr_cfg = config_dict.get("ocr_captcha", {})
     if not ocr_cfg.get("use_universal", True):
@@ -130,6 +176,16 @@ def create_ocr_for_platform(config_dict):
             debug = util.create_debug_logger(config_dict)
             debug.log(f"[OCR] Auto-selected tixcraft_tm model for {homepage}")
             return ocr
+
+    if _url_hostname(homepage) in CONST_UTK_RWD_TENANTS:
+        try:
+            ocr = ddddocr.DdddOcr(show_ad=False)
+            debug = util.create_debug_logger(config_dict)
+            debug.log(f"[OCR] Auto-selected ddddocr builtin model for {homepage}")
+            return ocr
+        except Exception as exc:
+            debug = util.create_debug_logger(config_dict)
+            debug.log(f"[OCR] Failed to load ddddocr builtin model: {exc}")
 
     return create_universal_ocr(config_dict)
 
@@ -192,16 +248,31 @@ def get_config_dict(args):
     return config_dict
 
 
+def get_card_prefix(config_dict, required_length):
+    """Return the configured card prefix cut to the length a platform asks for.
+
+    contact.credit_card_prefix is read by ibon and TicketPlus, and the
+    settings page takes 6 to 8 digits, so every reader states the length it
+    needs (0 when the page does not say). Returns "" when the value is not all
+    ASCII digits or is shorter than asked: a wrong prefix spends the
+    submission, an empty one leaves the box for the user.
+    """
+    prefix = config_dict.get("contact", {}).get("credit_card_prefix", "").strip()
+    if not (prefix.isascii() and prefix.isdigit()) or len(prefix) < required_length:
+        return ""
+    return prefix[:required_length] if required_length else prefix
+
+
 # ===== File Utilities =====
 
 def write_question_to_file(question_text):
-    working_dir = os.path.dirname(os.path.realpath(__file__))
-    target_path = os.path.join(working_dir, CONST_MAXBOT_QUESTION_FILE)
+    # Per-instance path: default instance keeps legacy root location.
+    target_path = util.get_instance_state_path(CONST_MAXBOT_QUESTION_FILE)
     util.write_string_to_file(target_path, question_text)
 
 def write_last_url_to_file(url):
-    working_dir = os.path.dirname(os.path.realpath(__file__))
-    target_path = os.path.join(working_dir, CONST_MAXBOT_LAST_URL_FILE)
+    # Per-instance path: default instance keeps legacy root location.
+    target_path = util.get_instance_state_path(CONST_MAXBOT_LAST_URL_FILE)
     util.write_string_to_file(target_path, url)
 
 
@@ -255,6 +326,30 @@ def send_telegram_notification(config_dict, stage, platform_name):
 
 # ===== DOM Tools =====
 
+# Assigning input.value directly updates the DOM but leaves a framework's model
+# stale: Vue/Vuetify, Angular's ngModel and React all install their own value
+# setter on the element and only react to changes made through the native one.
+# The field then looks filled while the form still counts it as empty, so the
+# submit button never unlocks.
+#
+# This is a fragment, not a standalone script -- paste it inside a caller's
+# IIFE so nothing reaches the global scope, then call setNativeInputValue().
+CONST_NATIVE_INPUT_SETTER_JS = '''
+        const setNativeInputValue = (input, value) => {
+            const descriptor = Object.getOwnPropertyDescriptor(
+                window.HTMLInputElement.prototype, 'value');
+            if (descriptor && descriptor.set) {
+                descriptor.set.call(input, value);
+            } else {
+                input.value = value;
+            }
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+            return input.value === value;
+        };
+'''
+
+
 async def nodriver_press_button(tab, select_query):
     if tab:
         try:
@@ -274,9 +369,10 @@ async def nodriver_force_check_checkbox(tab, checkbox_element):
 
     if checkbox_element:
         try:
-            # Use JavaScript to check and set checkbox state
-            result = await tab.evaluate('''
-                (function(element) {
+            # Element.apply passes the element in; tab.evaluate's second
+            # positional argument is await_promise, not a script argument.
+            result = await checkbox_element.apply('''
+                (element) => {
                     if (!element) return false;
 
                     // Check if already checked
@@ -291,8 +387,8 @@ async def nodriver_force_check_checkbox(tab, checkbox_element):
                         element.checked = true;
                         return element.checked;
                     }
-                })(arguments[0]);
-            ''', checkbox_element)
+                }
+            ''')
 
             is_finish_checkbox_click = bool(result)
 
@@ -302,34 +398,44 @@ async def nodriver_force_check_checkbox(tab, checkbox_element):
     return is_finish_checkbox_click
 
 async def nodriver_check_checkbox_enhanced(tab, select_query, config_dict=None):
-    """Enhanced checkbox function using direct JavaScript"""
+    """Tick a checkbox, falling back to setting the property when a click will not.
+
+    click() goes through the page's handlers but never throws on a checkbox, so
+    a preventDefault handler or a not-yet-interactive element is caught by
+    re-reading .checked; the fallback then sets it and dispatches change.
+    Returns a bool; the failure reason is only logged.
+    """
     debug = util.create_debug_logger(config_dict)
     is_checkbox_checked = False
 
     try:
         debug.log(f"Checking checkbox: {select_query}")
 
-        # Direct JavaScript find and check
+        selector_js = json.dumps(select_query)
         result = await tab.evaluate(f'''
             (function() {{
-                const checkbox = document.querySelector('{select_query}');
-                if (!checkbox) return false;
+                const checkbox = document.querySelector({selector_js});
+                if (!checkbox) return {{ok: false, reason: 'not found'}};
+                if (checkbox.checked) return {{ok: true, reason: 'already checked'}};
 
-                if (checkbox.checked) return true;
+                checkbox.click();
+                if (checkbox.checked) return {{ok: true, reason: 'click'}};
 
-                try {{
-                    checkbox.click();
-                    return checkbox.checked;
-                }} catch(e) {{
-                    checkbox.checked = true;
-                    return checkbox.checked;
-                }}
+                checkbox.checked = true;
+                checkbox.dispatchEvent(new Event('change', {{bubbles: true}}));
+                return {{
+                    ok: checkbox.checked,
+                    reason: checkbox.checked ? 'forced' : 'refused'
+                }};
             }})();
         ''')
 
-        is_checkbox_checked = bool(result)
-
-        debug.log(f"Checkbox result: {is_checkbox_checked}")
+        if isinstance(result, dict):
+            is_checkbox_checked = bool(result.get('ok'))
+            debug.log(f"Checkbox result: {is_checkbox_checked} ({result.get('reason')})")
+        else:
+            is_checkbox_checked = bool(result)
+            debug.log(f"Checkbox result: {is_checkbox_checked}")
 
     except Exception as exc:
         debug.log(f"Checkbox error: {exc}")
@@ -454,32 +560,139 @@ def convert_remote_object(obj, depth=0):
     else:
         return obj
 
-async def nodriver_current_url(tab):
+CONST_URL_EXIT_ERROR_STRINGS = [
+    "server rejected WebSocket connection: HTTP 500",
+    "[Errno 61] Connect call failed ('127.0.0.1',",
+    "[WinError 1225] ",
+]
+# WebSocket connection closed normally (e.g. after purchase completed or page navigation)
+# These are expected and should not be printed.
+CONST_URL_SILENT_ERROR_STRINGS = [
+    "no close frame received or sent",
+    "no close frame sent",
+    "no close frame received",
+]
+
+# A silent close is normal once or twice per navigation, but a sustained run of
+# them means the CDP websocket is dead: nodriver_current_url keeps returning "",
+# the main loop skips every dispatch, and the bot idles forever without ever
+# quitting (issue #374). Count them so that state becomes visible.
+# The main loop polls every 50ms, so 15 consecutive failures is close to a
+# second of being completely unable to read the URL - well past any transient.
+CONST_URL_SILENT_ERROR_REPORT_THRESHOLD = 15
+CONST_URL_SILENT_ERROR_REPORT_INTERVAL = 50
+
+_url_error_state = {"silent_count": 0, "last_error": "", "last_reported": 0,
+                    "js_timeout_count": 0}
+
+# The in-flight location.href read, kept alive across a timeout (issue #435).
+# Cancelling it lets its late CDP reply hit a cancelled Future, which raises
+# InvalidStateError inside zendriver's listener_loop and kills the task that
+# reads the websocket; the next un-timed CDP call then waits forever and the
+# instance shows as offline. One probe per tab also stops reads piling up
+# while the page is frozen.
+_url_probe_state = {"tab": None, "task": None}
+
+
+def _drain_url_probe(task):
+    """Retrieve a finished probe's exception so asyncio does not warn about it."""
+    if not task.cancelled():
+        task.exception()
+
+
+def _get_url_probe(tab):
+    probe = _url_probe_state["task"]
+    # A closed websocket ends zendriver's listener without failing the replies
+    # still pending, so a probe sent before the drop never finishes. A fresh
+    # probe reconnects, or raises into the #374 silent-error count.
+    listener = getattr(tab, "listener", None)
+    listener_dead = listener is not None and not listener.running
+    if probe is None or probe.done() or _url_probe_state["tab"] is not tab or listener_dead:
+        probe = asyncio.ensure_future(tab.js_dumps('window.location.href'))
+        probe.add_done_callback(_drain_url_probe)
+        _url_probe_state.update(tab=tab, task=probe)
+    return probe
+
+
+def classify_url_error(str_exc):
+    """Classify a nodriver_current_url exception.
+
+    Returns:
+        tuple[bool, bool]: (is_silent, is_quit_bot)
+    """
+    is_silent = any(s in str_exc for s in CONST_URL_SILENT_ERROR_STRINGS)
+    is_quit_bot = any(s in str_exc for s in CONST_URL_EXIT_ERROR_STRINGS)
+    return is_silent, is_quit_bot
+
+
+def get_url_error_count():
+    """Consecutive silent websocket failures seen so far (0 when healthy)."""
+    return _url_error_state["silent_count"]
+
+
+def get_url_js_timeout_count():
+    """Times js_dumps timed out, i.e. JS execution was suspended.
+
+    A Cloudflare full-page interstitial suspends JS the same way an alert does.
+    The main loop only reports this counter in its [URL DIAG] log line; it does
+    not trigger a new Cloudflare check.
+    """
+    return _url_error_state["js_timeout_count"]
+
+
+def record_url_silent_error(str_exc):
+    """Accumulate a silent failure; report only at the threshold and interval.
+
+    Returns:
+        bool: True when the caller should surface the error to the user.
+    """
+    _url_error_state["silent_count"] += 1
+    _url_error_state["last_error"] = str_exc
+
+    count = _url_error_state["silent_count"]
+    if count < CONST_URL_SILENT_ERROR_REPORT_THRESHOLD:
+        return False
+
+    last_reported = _url_error_state["last_reported"]
+    if last_reported == 0:
+        _url_error_state["last_reported"] = count
+        return True
+    if count - last_reported >= CONST_URL_SILENT_ERROR_REPORT_INTERVAL:
+        _url_error_state["last_reported"] = count
+        return True
+    return False
+
+
+def reset_url_error_state():
+    """Clear the counter. Returns how many failures were pending (0 if none)."""
+    recovered = _url_error_state["silent_count"]
+    _url_error_state["silent_count"] = 0
+    _url_error_state["last_error"] = ""
+    _url_error_state["last_reported"] = 0
+    return recovered
+
+
+async def nodriver_current_url(tab, config_dict=None):
+    debug = util.create_debug_logger(config_dict)
     is_quit_bot = False
-    exit_bot_error_strings = [
-        "server rejected WebSocket connection: HTTP 500",
-        "[Errno 61] Connect call failed ('127.0.0.1',",
-        "[WinError 1225] ",
-    ]
-    # WebSocket connection closed normally (e.g. after purchase completed or page navigation)
-    # These are expected and should not be printed
-    silent_error_strings = [
-        "no close frame received or sent",
-        "no close frame sent",
-        "no close frame received",
-    ]
 
     url = ""
     if tab:
         url_dict = {}
         try:
+            # shield: a timeout must not cancel the probe (see _url_probe_state)
             url_dict = await asyncio.wait_for(
-                tab.js_dumps('window.location.href'), timeout=5.0
+                asyncio.shield(_get_url_probe(tab)), timeout=5.0
             )
         except asyncio.TimeoutError:
-            # js_dumps blocks when JS execution is suspended (alert dialog, navigation, tab throttling)
+            # js_dumps blocks when JS execution is suspended (alert dialog,
+            # navigation, tab throttling, or a Cloudflare full-page interstitial)
             # tab.target.url is a CDP-cached value that never requires JS execution
+            _url_error_state["js_timeout_count"] += 1
             url = tab.target.url if hasattr(tab, 'target') and tab.target else ""
+            # [URL DIAG] Step 0: surface the otherwise-invisible suspended-JS path.
+            # Naturally rate-limited (this branch costs ~5s per hit).
+            debug.log(f"[URL DIAG] js_dumps timed out (5s); fallback target.url={url!r}")
             return url, is_quit_bot
         except Exception as exc:
             str_exc = ""
@@ -487,13 +700,28 @@ async def nodriver_current_url(tab):
                 str_exc = str(exc)
             except Exception as exc2:
                 pass
-            is_silent = any(s in str_exc for s in silent_error_strings)
+            is_silent, is_exit_error = classify_url_error(str_exc)
+            if is_exit_error:
+                is_quit_bot = True
             if not is_silent:
                 print(exc)
-            if len(str_exc) > 0:
-                for each_error_string in exit_bot_error_strings:
-                    if each_error_string in str_exc:
-                        is_quit_bot = True
+            # [URL DIAG] Step 0: a stale/dead tab target surfaces here (not as timeout).
+            # Expected websocket-close errors (silent list) flood the log when the page
+            # is closed while the loop still polls; the throttled empty-url log in the
+            # main loop keeps surfacing that state, so skip the per-poll DIAG line.
+            if not is_silent:
+                target_url_now = getattr(getattr(tab, 'target', None), 'url', None)
+                debug.log(f"[URL DIAG] js_dumps error; target.url={target_url_now!r}; exc={str_exc[:120]!r}")
+            elif record_url_silent_error(str_exc):
+                # print() rather than debug.log(): this is an actionable failure
+                # the user must see even with verbose off. Behaviour is unchanged
+                # on purpose - no auto-reconnect, no forced quit - so the user
+                # decides what to do (issue #374).
+                count = get_url_error_count()
+                print(f"[URL ERROR] Browser connection lost: {count} consecutive "
+                      f"websocket failures ({str_exc[:80]}).")
+                print("[URL ERROR] The bot cannot read the page URL and will keep "
+                      "idling. Please close the browser and restart the bot.")
 
         url_array = []
         if url_dict:
@@ -502,6 +730,11 @@ async def nodriver_current_url(tab):
                     if "0" in url_dict[k]:
                         url_array.append(url_dict[k]["0"])
             url = ''.join(url_array)
+
+        if len(url) > 0:
+            recovered = reset_url_error_state()
+            if recovered > 0:
+                debug.log(f"[URL DIAG] websocket recovered after {recovered} silent errors")
     return url, is_quit_bot
 
 async def nodriver_resize_window(tab, config_dict):
@@ -614,17 +847,229 @@ def _find_cf_iframe_in_dom(node, depth=0):
     return (None, None)
 
 
-async def _cdp_click(tab, x, y):
-    """Dispatch CDP mousePressed + mouseReleased at (x, y)."""
+async def cdp_click_at(tab, x, y):
+    """Dispatch CDP mousePressed + mouseReleased at (x, y).
+
+    buttons is the bitmask of what is held down at that instant: 1 while
+    pressed, 0 once released. zendriver 0.15.3 sends 1 for both, which upstream
+    corrected in cdpdriver/zendriver#267 after page scripts were observed
+    reading the stale state -- and omitting it entirely, as this used to, is
+    worse than either.
+
+    force mirrors PointerEvent.pressure, which a real mouse reports as 0.5
+    while down and 0 when up. Leaving it unset makes every synthetic click
+    pressureless, which is exactly the kind of signal a challenge script scores.
+    """
     await tab.send(cdp.input_.dispatch_mouse_event(
         type_="mousePressed", x=x, y=y,
-        button=cdp.input_.MouseButton("left"), click_count=1
+        button=cdp.input_.MouseButton("left"),
+        buttons=1, click_count=1, force=0.5,
     ))
     await tab.sleep(0.05)
     await tab.send(cdp.input_.dispatch_mouse_event(
         type_="mouseReleased", x=x, y=y,
-        button=cdp.input_.MouseButton("left"), click_count=1
+        button=cdp.input_.MouseButton("left"),
+        buttons=0, click_count=1, force=0.0,
     ))
+
+
+async def solve_turnstile_checkbox(tab, show_debug=False):
+    """Click the Turnstile checkbox after locating its iframe through CDP.
+
+    The iframe is invisible to document.querySelector -- only
+    DOM.getDocument(pierce=True) reaches it -- so the coordinates cannot come
+    from getBoundingClientRect. On a KKTIX login form, for instance, the
+    .cf-turnstile container is the full width of the form and says nothing
+    about where the checkbox actually sits.
+
+    Returns True when a click was dispatched. That is deliberately not a claim
+    that the challenge passed: a full-page interstitial and an embedded widget
+    prove success in different ways, so verification stays with the caller.
+    """
+    debug = util.create_debug_logger(enabled=show_debug)
+
+    try:
+        doc = await tab.send(cdp.dom.get_document(depth=-1, pierce=True))
+        node_id, _src = _find_cf_iframe_in_dom(doc)
+        if not node_id:
+            return False
+
+        debug.log(f"[TURNSTILE] Found iframe via DOM pierce (nodeId={node_id})")
+
+        # Coordinates are viewport-relative, so a widget below the fold would
+        # otherwise resolve to whatever happens to sit at those coordinates.
+        try:
+            await tab.send(cdp.dom.scroll_into_view_if_needed(node_id=node_id))
+        except Exception as scroll_exc:
+            debug.log(f"[TURNSTILE] Scroll into view failed, using current position: {scroll_exc}")
+
+        box = await tab.send(cdp.dom.get_box_model(node_id=node_id))
+        if not (box and box.content):
+            debug.log("[TURNSTILE] Box model unavailable for the iframe")
+            return False
+
+        # content quad: 4 points [x1,y1, x2,y2, x3,y3, x4,y4]. Take min/max
+        # rather than assuming quad[0] is the top-left corner -- the quad is
+        # not guaranteed to be axis-aligned.
+        quad = box.content
+        if len(quad) < 8:
+            debug.log(f"[TURNSTILE] Unexpected quad length: {len(quad)}")
+            return False
+
+        xs = quad[0::2]
+        ys = quad[1::2]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        width = max_x - min_x
+        height = max_y - min_y
+
+        click_x = min_x + width * CONST_TURNSTILE_CHECKBOX_X_RATIO
+        click_y = min_y + height / 2
+
+        debug.log(f"[TURNSTILE] CDP click at ({click_x:.0f}, {click_y:.0f}), "
+                  f"widget size: {width:.0f}x{height:.0f}")
+        await cdp_click_at(tab, click_x, click_y)
+        return True
+
+    except Exception as exc:
+        debug.log(f"[TURNSTILE] DOM pierce click failed: {exc}")
+        return False
+
+
+# Turnstile usually writes into cf-turnstile-response, but some challenges use
+# the underscored cf_challenge_response instead -- zendriver's verify_cf checks
+# both, and checking only the first would read a solved challenge as unsolved.
+CONST_TURNSTILE_RESPONSE_STATE_JS = '''
+    (function() {
+        const selectors = [
+            'input[name="cf-turnstile-response"]',
+            'input[name="cf_challenge_response"]'
+        ];
+        for (const selector of selectors) {
+            const el = document.querySelector(selector);
+            if (el) return { present: true, value: el.value || '' };
+        }
+        return { present: false, value: '' };
+    })();
+'''
+
+
+async def read_turnstile_response(tab):
+    """Return (field_present, token_value) for the Turnstile response input.
+
+    Raises nothing: a navigating page makes evaluate throw, and to this
+    function that is simply "unknown right now".
+    """
+    try:
+        state = await tab.evaluate(CONST_TURNSTILE_RESPONSE_STATE_JS)
+    except Exception:
+        return None, ""
+    if not isinstance(state, dict):
+        return None, ""
+    return bool(state.get('present')), (state.get('value') or "")
+
+
+async def has_turnstile_token_field(tab):
+    """True when the page carries a Turnstile response field."""
+    present, _value = await read_turnstile_response(tab)
+    return bool(present)
+
+
+async def wait_for_turnstile_token(tab, timeout=None, interval=None, show_debug=False):
+    """Poll the embedded Turnstile response field until it holds a real token.
+
+    Returns the token, or "" if none arrived in time. This is the only reliable
+    proof that an embedded widget was solved: the CDP target outlives a solved
+    Turnstile, and the HTML indicators that mark an active challenge never
+    appear on an embedded widget at all -- so checking those would report
+    success the moment the click was dispatched, solved or not.
+    """
+    debug = util.create_debug_logger(enabled=show_debug)
+
+    if timeout is None:
+        timeout = CLOUDFLARE_TOKEN_WAIT
+    if interval is None:
+        interval = CLOUDFLARE_TOKEN_POLL
+
+    # Read before sleeping: a managed widget can already be solved by the time
+    # anyone asks, and waiting out an interval to discover that is pure delay.
+    waited = 0.0
+    while True:
+        _present, token = await read_turnstile_response(tab)
+        if len(token) > CONST_TURNSTILE_MIN_TOKEN_LENGTH:
+            debug.log(f"[TURNSTILE] Token received (len={len(token)}) after {waited:.2f}s")
+            return token
+
+        if waited >= timeout:
+            break
+        await tab.sleep(interval)
+        waited += interval
+
+    debug.log(f"[TURNSTILE] No token within {timeout}s")
+    return ""
+
+
+async def wait_for_challenge_cleared(tab, show_debug=False, timeout=None, interval=None):
+    """Wait until a dispatched Turnstile click is proven to have worked.
+
+    Three separate things count as proof, because the two shapes of challenge
+    finish differently and one of them is a navigation:
+
+        token filled        the widget was solved in place (embedded form)
+        field disappeared   the page moved on
+        URL changed         same thing, seen from the other side
+
+    Waiting only for a token is what made a full-page interstitial look like a
+    failure: it clears by navigating away, so the token never arrives on the
+    document being polled. Reporting failure there also triggered a reload,
+    which threw away a challenge that had in fact just been passed.
+
+    Returns True on any of the three, False on timeout.
+    """
+    debug = util.create_debug_logger(enabled=show_debug)
+
+    if timeout is None:
+        timeout = CLOUDFLARE_TOKEN_WAIT
+    if interval is None:
+        interval = CLOUDFLARE_TOKEN_POLL
+
+    start_present, _start_token = await read_turnstile_response(tab)
+    start_url = await nodriver_current_url_safe(tab)
+
+    waited = 0.0
+    while True:
+        present, token = await read_turnstile_response(tab)
+
+        if len(token) > CONST_TURNSTILE_MIN_TOKEN_LENGTH:
+            debug.log(f"[TURNSTILE] Solved: token received (len={len(token)}) after {waited:.2f}s")
+            return True
+
+        if start_present and present is False:
+            debug.log(f"[TURNSTILE] Solved: challenge field is gone after {waited:.2f}s")
+            return True
+
+        current_url = await nodriver_current_url_safe(tab)
+        if start_url and current_url and current_url != start_url:
+            debug.log(f"[TURNSTILE] Solved: page left the challenge after {waited:.2f}s "
+                      f"({current_url})")
+            return True
+
+        if waited >= timeout:
+            break
+        await tab.sleep(interval)
+        waited += interval
+
+    debug.log(f"[TURNSTILE] No sign the challenge cleared within {timeout}s")
+    return False
+
+
+async def nodriver_current_url_safe(tab):
+    """window.location.href, or "" while the page is mid-navigation."""
+    try:
+        url = await tab.evaluate('window.location.href')
+    except Exception:
+        return ""
+    return url if isinstance(url, str) else ""
 
 
 async def handle_cloudflare_challenge(tab, config_dict, max_retry=None):
@@ -658,36 +1103,8 @@ async def handle_cloudflare_challenge(tab, config_dict, max_retry=None):
                 debug.log(f"[CLOUDFLARE] Retry attempt {retry_count}...")
                 await tab.sleep(3 + retry_count)
 
-            clicked = False
-
             # Method 1: CDP DOM pierce + getBoxModel (most precise)
-            try:
-                doc = await tab.send(cdp.dom.get_document(depth=-1, pierce=True))
-                node_id, src = _find_cf_iframe_in_dom(doc)
-                if node_id:
-                    debug.log(f"[CLOUDFLARE] Found iframe via DOM pierce (nodeId={node_id})")
-                    try:
-                        box = await tab.send(cdp.dom.get_box_model(node_id=node_id))
-                        if box and box.content:
-                            # content quad: 4 points [x1,y1, x2,y2, x3,y3, x4,y4]
-                            quad = box.content
-                            if len(quad) >= 6:
-                                ix = quad[0]
-                                iy = quad[1]
-                                iw = quad[2] - quad[0]
-                                ih = quad[5] - quad[1]
-                                # Checkbox is ~30px from left, vertically centered
-                                click_x = ix + 30
-                                click_y = iy + (ih / 2)
-                                debug.log(f"[CLOUDFLARE] CDP click via DOM pierce at ({click_x:.0f}, {click_y:.0f}), size: {iw:.0f}x{ih:.0f}")
-                                await _cdp_click(tab, click_x, click_y)
-                                clicked = True
-                            else:
-                                debug.log(f"[CLOUDFLARE] Unexpected quad length: {len(quad)}")
-                    except Exception as box_exc:
-                        debug.log(f"[CLOUDFLARE] getBoxModel failed: {box_exc}")
-            except Exception as exc:
-                debug.log(f"[CLOUDFLARE] DOM pierce method failed: {exc}")
+            clicked = await solve_turnstile_checkbox(tab, show_debug=cf_debug)
 
             # Method 2: Text label positioning (proven on real CF pages)
             if not clicked:
@@ -743,7 +1160,7 @@ async def handle_cloudflare_challenge(tab, config_dict, max_retry=None):
                             click_x = label_info["x"] + 30
                             click_y = label_info["y"] + label_info["h"] + 32
                             debug.log(f"[CLOUDFLARE] CDP click via text label at ({click_x:.0f}, {click_y:.0f})")
-                            await _cdp_click(tab, click_x, click_y)
+                            await cdp_click_at(tab, click_x, click_y)
                             clicked = True
                 except Exception as exc:
                     debug.log(f"[CLOUDFLARE] Text label method failed: {exc}")
@@ -760,50 +1177,32 @@ async def handle_cloudflare_challenge(tab, config_dict, max_retry=None):
                 except Exception:
                     pass
 
-            # Wait for challenge to resolve
             wait_time = CLOUDFLARE_WAIT_TIME + (retry_count * 2)
-            await tab.sleep(wait_time)
 
-            # Verify: check if CF challenge is resolved
-            # Note: CDP target persists even after solved Turnstile, so use HTML-only check
-            # when a click was dispatched. HTML active indicators only appear in full-page
-            # interstitials, not in embedded (solved) Turnstile widgets.
+            # Verify the challenge actually cleared. Do not try to classify the
+            # challenge first: a token field is present on both an embedded
+            # widget and a full-page interstitial, but only the former fills it
+            # -- the latter clears by navigating away. Classifying on that field
+            # made every interstitial look like a failure, and the failure then
+            # triggered a reload that discarded a challenge which had just been
+            # passed. wait_for_challenge_cleared accepts whichever proof arrives.
             if clicked:
-                still_active = False
-                try:
-                    html_content = await tab.get_content()
-                    if html_content:
-                        html_lower = html_content.lower()
-                        active_indicators = [
-                            "cf-browser-verification",
-                            "cf-challenge-running",
-                            "cf-spinner-allow-5-secs",
-                            "checking your browser",
-                        ]
-                        still_active = any(ind in html_lower for ind in active_indicators)
-                except Exception as exc:
-                    debug.log(f"[CLOUDFLARE] Post-click verification failed: {exc}")
-                    still_active = True
-                if not still_active:
+                if await wait_for_challenge_cleared(tab, show_debug=cf_debug):
                     debug.log("[CLOUDFLARE] Challenge bypassed successfully")
                     return True
             else:
                 # No click dispatched; use full detection
+                await tab.sleep(wait_time)
                 if not await detect_cloudflare_challenge(tab, cf_debug):
                     debug.log("[CLOUDFLARE] Challenge resolved (no click needed)")
                     return True
 
             debug.log(f"[CLOUDFLARE] Attempt {retry_count + 1} unsuccessful")
 
-            if retry_count == max_retry - 1:
-                try:
-                    debug.log("[CLOUDFLARE] Last attempt: Refreshing page")
-                    await tab.reload()
-                    await tab.sleep(5)
-                    if not await detect_cloudflare_challenge(tab, cf_debug):
-                        return True
-                except Exception:
-                    pass
+            # Deliberately no reload here. Reloading a challenge that is still
+            # settling restarts it, and on a transit interstitial it can throw
+            # away a pass that had already been granted. Let the outer retry
+            # click again instead.
 
         except Exception as exc:
             debug.log(f"[CLOUDFLARE] Error during processing: {exc}")
@@ -815,8 +1214,24 @@ async def handle_cloudflare_challenge(tab, config_dict, max_retry=None):
 # ===== Pause Mechanism =====
 
 async def check_and_handle_pause(config_dict=None):
-    """check pause file and handle pause state"""
-    if os.path.exists(CONST_MAXBOT_INT28_FILE):
+    """check pause file and handle pause state
+
+    Per-instance: each instance only checks its own pause file
+    (default instance maps to the legacy root-level file).
+    """
+    if os.path.exists(util.get_instance_state_path(CONST_MAXBOT_INT28_FILE)):
+        return True
+    return False
+
+async def check_and_handle_quit(config_dict=None):
+    """check stop file and signal instance termination
+
+    Per-instance: each instance only checks its own stop file
+    (default instance maps to the legacy root-level file). The main
+    loop sets is_quit_bot on a hit, reusing the existing clean
+    shutdown path (driver.stop + break).
+    """
+    if os.path.exists(util.get_instance_state_path(CONST_MAXBOT_INT28_QUIT_FILE)):
         return True
     return False
 
@@ -902,7 +1317,8 @@ def get_nodriver_browser_args():
         "--disable-logging",
         "--disable-login-animations",
         "--disable-login-screen-apps",
-        "--disable-notifications",
+        # No --disable-notifications: it removes window.Notification/PushManager,
+        # which a normal Chrome always has. Prefs already deny notifications.
         "--disable-password-generation",
         "--disable-popup-blocking",
         "--disable-renderer-backgrounding",
@@ -1044,12 +1460,118 @@ def nodriver_overwrite_prefs(conf):
         outfile.write(json_str)
 
 
+_NATIVE_CLIENT_HINTS_JS = """(async () => {
+    const d = navigator.userAgentData;
+    if (!d) return null;
+    const h = await d.getHighEntropyValues(['architecture', 'bitness', 'model',
+        'platformVersion', 'fullVersionList', 'wow64', 'formFactors']);
+    return {ua: navigator.userAgent, h: h};
+})()"""
+
+
+async def nodriver_fix_headless_client_hints(driver, tab, config_dict):
+    """Headless only. zendriver (0.16.0 pinned; unchanged in 0.17.1/main) strips
+    'Headless' from the UA via Network.setUserAgentOverride without
+    userAgentMetadata, which empties Client Hints (userAgentData.brands=[], no
+    sec-ch-ua headers). Upstream fix pending: cdpdriver/zendriver PR #293.
+    Re-apply the override on this tab with the browser's native metadata.
+    Re-verify after upgrading zendriver."""
+    debug = util.create_debug_logger(config_dict)
+    # Leave driver.config.headless alone: zendriver reads it per Connection and
+    # patches each tab's UA on its first send (_prepare_headless, guarded by the
+    # per-connection _prep_headless_done). Clearing it would leave tabs opened
+    # later (Cityline switches to a site-opened tab) with a HeadlessChrome UA.
+    # On this tab that patch runs before the first _send below, so the override
+    # sent here is the one that stays.
+
+    async def _send(cmd):
+        return await asyncio.wait_for(asyncio.shield(tab.send(cmd)), 10)
+
+    # Reading the native hints needs the override cleared, which exposes
+    # "HeadlessChrome" until a new override lands. Hold the replacement UA
+    # first, so a failure below can always put a Headless-free UA back.
+    fallback_ua = await _native_user_agent(tab, _send)
+    if not fallback_ua:
+        debug.log("[HEADLESS] Native UA unavailable, Client Hints left as zendriver set them")
+        return False
+
+    info = None
+    try:
+        await _send(cdp.network.set_user_agent_override(user_agent=""))
+        info = await _read_native_client_hints(tab)
+        h = info.get("h") if isinstance(info, dict) else None
+        if h and h.get("brands"):
+            def _brands(items):
+                return [cdp.emulation.UserAgentBrandVersion(brand=i["brand"], version=i["version"]) for i in items]
+
+            metadata = cdp.emulation.UserAgentMetadata(
+                platform=h["platform"], platform_version=h["platformVersion"],
+                architecture=h["architecture"], model=h["model"], mobile=h["mobile"],
+                brands=_brands(h["brands"]), full_version_list=_brands(h["fullVersionList"]),
+                bitness=h.get("bitness"), wow64=h.get("wow64"), form_factors=h.get("formFactors"))
+            user_agent = info["ua"].replace("HeadlessChrome", "Chrome")
+            await _send(cdp.network.set_user_agent_override(user_agent=user_agent, user_agent_metadata=metadata))
+            debug.log("[HEADLESS] Client Hints restored with native metadata")
+            return True
+        debug.log("[HEADLESS] Native Client Hints unavailable, falling back to UA-only override")
+    except Exception as exc:
+        debug.log(f"[HEADLESS] Client Hints restore failed: {exc}")
+    # Fallback = zendriver's original behavior: never leave "HeadlessChrome" in the UA
+    ua = info["ua"] if isinstance(info, dict) and info.get("ua") else fallback_ua
+    try:
+        await _send(cdp.network.set_user_agent_override(user_agent=ua.replace("Headless", "")))
+    except Exception as exc:
+        debug.log(f"[HEADLESS] UA-only fallback failed, UA may still read HeadlessChrome: {exc}")
+    return False
+
+
+async def _native_user_agent(tab, send):
+    """The browser's UA string, read without touching this tab's override.
+    Browser.getVersion reports the browser default; navigator.userAgent (the
+    zendriver-patched UA) is the fallback. Either works once "Headless" is cut."""
+    try:
+        version = await send(cdp.browser.get_version())
+        if isinstance(version, tuple) and len(version) > 3 and version[3]:
+            return version[3]
+    except Exception:
+        pass
+    try:
+        ua = await asyncio.wait_for(asyncio.shield(
+            tab.evaluate("navigator.userAgent", return_by_value=True)), 10)
+    except Exception:
+        return None
+    return ua if isinstance(ua, str) and ua else None
+
+
+async def _read_native_client_hints(tab):
+    """userAgentData exists only in secure contexts; the startup about:blank is not
+    one, so read it from the local chrome://version page (no network request)."""
+    async def _eval():
+        return await asyncio.wait_for(asyncio.shield(tab.evaluate(
+            _NATIVE_CLIENT_HINTS_JS, await_promise=True, return_by_value=True)), 10)
+
+    info = await _eval()
+    if not isinstance(info, dict):
+        await asyncio.wait_for(asyncio.shield(tab.get("chrome://version/")), 15)
+        info = await _eval()
+    return info
+
+
 # ===== Shared captcha image capture =====
+
+# Captcha <img> src markers: kham / ibon serve /pic.aspx?TYPE=, the UTK RWD
+# sites (中職售票) /Home/pic?TYPE=, also under a virtual directory (/DEA/Home/pic).
+CONST_CAPTCHA_IMG_SRC_MARKERS = ('/pic.aspx?TYPE=', '/Home/pic?TYPE=')
+# The UTK RWD login popup's captcha shares the page with the order captcha and
+# comes first in the DOM; it is never the one to solve here.
+CONST_CAPTCHA_IMG_SKIP_IDS = ('master_chk_pic',)
+
 
 async def nodriver_get_captcha_image_from_dom_snapshot(tab, config_dict):
     """
     Use DOMSnapshot to find captcha image inside Shadow DOM and get base64 data.
-    Supports IMG elements with '/pic.aspx?TYPE=' pattern and CANVAS fallback.
+    Supports IMG elements whose src carries a CONST_CAPTCHA_IMG_SRC_MARKERS
+    pattern, and a CANVAS fallback.
     Used by ibon and kham family platforms.
     Returns: img_base64 (bytes) or None
     """
@@ -1087,8 +1609,11 @@ async def nodriver_get_captcha_image_from_dom_snapshot(tab, config_dict):
                                 attr_value = strings[attrs[i + 1]]
                                 attr_dict[attr_name] = attr_value
 
-                        if '/pic.aspx?TYPE=' in attr_dict.get('src', ''):
-                            target_img_url = attr_dict.get('src', '')
+                        src = attr_dict.get('src', '')
+                        if attr_dict.get('id') in CONST_CAPTCHA_IMG_SKIP_IDS:
+                            continue
+                        if any(marker in src for marker in CONST_CAPTCHA_IMG_SRC_MARKERS):
+                            target_img_url = src
                             if hasattr(doc.nodes, 'backend_node_id') and idx < len(doc.nodes.backend_node_id):
                                 img_backend_node_id = doc.nodes.backend_node_id[idx]
 

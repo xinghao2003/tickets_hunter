@@ -21,9 +21,11 @@ from nodriver_common import (
     asyncio_sleep_with_pause_check,
     check_and_handle_pause,
     create_universal_ocr,
+    get_card_prefix,
     nodriver_check_checkbox,
     nodriver_current_url,
     nodriver_get_captcha_image_from_dom_snapshot,
+    nodriver_press_button,
     play_sound_while_ordering,
     send_discord_notification,
     send_telegram_notification,
@@ -31,9 +33,15 @@ from nodriver_common import (
     CONST_FROM_TOP_TO_BOTTOM,
     CONST_MAXBOT_ANSWER_ONLINE_FILE,
     CONST_MAXBOT_INT28_FILE,
+    CONST_NATIVE_INPUT_SETTER_JS,
     CONST_OCR_CAPTCH_IMAGE_SOURCE_CANVAS,
     CONST_OCR_CAPTCH_IMAGE_SOURCE_NON_BROWSER,
 )
+
+# The /Vaildate/ cardholder page states the length in its label, set per event
+# ("請輸入中國信託信用卡號前 6 碼", issue #318). Six is the fallback.
+CONST_IBON_CARD_PREFIX_LENGTH = 6
+CONST_IBON_CARD_PREFIX_LENGTH_RE = re.compile(r"前(\d{1,2})[碼位]")
 
 # Backward-compatible alias (function moved to nodriver_common)
 nodriver_ibon_get_captcha_image_from_shadow_dom = nodriver_get_captcha_image_from_dom_snapshot
@@ -119,7 +127,7 @@ async def register_ibon_alert_handler(tab, config_dict):
 
     async def handle_ibon_alert(event):
         # Skip alert handling when bot is paused (let user handle manually)
-        if os.path.exists(CONST_MAXBOT_INT28_FILE):
+        if os.path.exists(util.get_instance_state_path(CONST_MAXBOT_INT28_FILE)):
             return
 
         # On checkout page, only auto-dismiss known sold-out/failure alerts.
@@ -189,7 +197,7 @@ async def dismiss_pending_ibon_dialog(tab, config_dict):
 
 async def nodriver_ibon_login(tab, config_dict, driver):
     """
-    專門的 ibon 登入函數，整合 cookie 處理、頁面重新載入和登入狀態驗證
+    專門的 ibon 登入函數，整合 cookie 處理和登入狀態驗證（不重新載入頁面）
     """
     debug = util.create_debug_logger(config_dict)
 
@@ -248,10 +256,10 @@ async def nodriver_ibon_login(tab, config_dict, driver):
 
 async def nodriver_ibon_date_auto_select_pierce(tab, config_dict):
     """
-    NoDriver ibon 日期自動選擇實作 - 使用 CDP pierce=True 參數
-    直接穿透 Shadow DOM，比 DOMSnapshot 更簡潔高效
+    NoDriver ibon 日期自動選擇實作 - 使用 CDP DOM.perform_search
+    (include_user_agent_shadow_dom=True) 穿透 Shadow DOM，比 DOMSnapshot 更簡潔高效
 
-    使用 CDP DOM.query_selector_all(pierce=True) 直接查詢 Shadow DOM 中的按鈕
+    get_document 以 pierce=False 取得根節點，再用 DOM.perform_search 查詢 Shadow DOM 中的按鈕
     參考：https://ultrafunkamsterdam.github.io/nodriver/nodriver/cdp/dom.html
     """
     from zendriver import cdp
@@ -314,7 +322,7 @@ async def nodriver_ibon_date_auto_select_pierce(tab, config_dict):
         elapsed = time.time() - start_time
         debug.log(f"[IBON DATE PIERCE] No buttons found after {elapsed:.1f}s, proceeding with search anyway...")
 
-    # Step 4: Get document with pierce=True to enable Shadow DOM traversal
+    # Step 4: Get document root with pierce=False (Shadow DOM is reached via perform_search below)
     # Use shallow depth to avoid CBOR stack overflow on complex pages
     try:
         doc_result = await tab.send(cdp.dom.get_document(depth=0, pierce=False))
@@ -362,7 +370,7 @@ async def nodriver_ibon_date_auto_select_pierce(tab, config_dict):
         debug.log(f"[IBON DATE PIERCE] perform_search failed: {e}")
         return False
 
-    # Step 5: Extract button data and date context
+    # Step 6: Extract button data and date context
     purchase_buttons = []
 
     for node_id in button_node_ids:
@@ -423,10 +431,13 @@ async def nodriver_ibon_date_auto_select_pierce(tab, config_dict):
                         )
 
                         if is_tr_container:
-                            # Found potential container, extract outer HTML for date context
+                            # Found container; extract its full text (not a 200-char slice).
+                            # Strip HTML tags so date_context holds the date column AND the
+                            # session-name column (e.g. "雙日票"), enabling keyword match on
+                            # ticket-type names when sessions share the same start date.
                             try:
                                 outer_html = await tab.send(cdp.dom.get_outer_html(node_id=current_node_id))
-                                date_context = outer_html[:200]  # Use first 200 chars
+                                date_context = util.remove_html_tags(outer_html)
                                 break
                             except Exception:
                                 pass
@@ -455,8 +466,15 @@ async def nodriver_ibon_date_auto_select_pierce(tab, config_dict):
         debug.log("[IBON DATE PIERCE] No valid buttons extracted")
         return False
 
-    # Step 6: Filter disabled buttons
-    enabled_buttons = [btn for btn in purchase_buttons if not btn['disabled']]
+    # Step 6: Filter disabled buttons + keyword_exclude (Stage 4: date selection)
+    enabled_buttons = []
+    for btn in purchase_buttons:
+        if btn['disabled']:
+            continue
+        if util.reset_row_text_if_match_keyword_exclude(config_dict, btn.get('date_context', '')):
+            debug.log(f"[IBON DATE PIERCE] Excluded by keyword_exclude: {btn.get('date_context', '')[:50]}")
+            continue
+        enabled_buttons.append(btn)
 
     debug.log(f"[IBON DATE PIERCE] {len(enabled_buttons)} enabled button(s)")
 
@@ -724,32 +742,28 @@ async def nodriver_ibon_date_auto_select_domsnapshot(tab, config_dict):
                             else:
                                 break
 
-                        # Step 4: Find .date element within .tr container
+                        # Step 4: Collect all text under the .tr container.
+                        # The row has columns: date / session-name / venue / button.
+                        # The session-name column (e.g. "雙日票", "08/29單日票") carries no
+                        # marker class, so gather the whole row's text instead of only the
+                        # .date cell. This lets keyword matching target ticket-type names
+                        # when several sessions share the same start date.
                         if tr_container_idx >= 0:
-                            # Search siblings and children of .tr container for .date element
-                            for j in range(len(node_names)):
-                                if parent_indices[j] == tr_container_idx or parent_indices[j] == i:
-                                    # Check if this node has class='date' or class contains 'date'
-                                    if j < len(attributes_list):
-                                        node_attrs = {}
-                                        node_attr_indices = attributes_list[j]
-                                        for k in range(0, len(node_attr_indices), 2):
-                                            if k + 1 < len(node_attr_indices):
-                                                key = strings[node_attr_indices[k]]
-                                                val = strings[node_attr_indices[k + 1]]
-                                                node_attrs[key] = val
-
-                                        node_class = node_attrs.get('class', '')
-                                        if 'date' in node_class:
-                                            # Extract text content from this node's children
-                                            for text_idx in range(j + 1, min(j + 10, len(node_names))):
-                                                if node_names[text_idx] == '#text':
-                                                    date_text = node_values[text_idx].strip()
-                                                    if date_text:
-                                                        date_context = date_text
-                                                        break
-                                            if date_context:
-                                                break
+                            context_parts = []
+                            for j, j_name in enumerate(node_names):
+                                if j_name != '#text':
+                                    continue
+                                ancestor = parent_indices[j] if j < len(parent_indices) else -1
+                                hops = 0
+                                while ancestor >= 0 and hops < 12:
+                                    if ancestor == tr_container_idx:
+                                        text_value = node_values[j].strip()
+                                        if text_value:
+                                            context_parts.append(text_value)
+                                        break
+                                    ancestor = parent_indices[ancestor] if ancestor < len(parent_indices) else -1
+                                    hops += 1
+                            date_context = ' '.join(context_parts)
 
                     purchase_buttons.append({
                         'backend_node_id': backend_node_ids[i],
@@ -768,8 +782,15 @@ async def nodriver_ibon_date_auto_select_domsnapshot(tab, config_dict):
         debug.log("[IBON DATE] No purchase buttons found in Shadow DOM")
         return False
 
-    # Step 5: Filter disabled buttons
-    enabled_buttons = [btn for btn in purchase_buttons if not btn['disabled']]
+    # Step 5: Filter disabled buttons + keyword_exclude (Stage 4: date selection)
+    enabled_buttons = []
+    for btn in purchase_buttons:
+        if btn['disabled']:
+            continue
+        if util.reset_row_text_if_match_keyword_exclude(config_dict, btn.get('date_context', '')):
+            debug.log(f"[IBON DATE] Excluded by keyword_exclude: {btn.get('date_context', '')[:50]}")
+            continue
+        enabled_buttons.append(btn)
 
     debug.log(f"[IBON DATE] Found {len(enabled_buttons)} enabled button(s)")
 
@@ -901,10 +922,12 @@ async def nodriver_ibon_date_auto_select_domsnapshot(tab, config_dict):
     return is_date_assigned
 
 async def nodriver_ibon_ticket_agree(tab):
+    is_finish_checkbox_click = False
     for i in range(3):
-        is_finish_checkbox_click = await nodriver_check_checkbox(tab, '#agreen:not(:checked)')
+        is_finish_checkbox_click = await nodriver_check_checkbox(tab, '#agreen')
         if is_finish_checkbox_click:
             break
+    return is_finish_checkbox_click
 
 async def nodriver_ibon_allow_not_adjacent_seat(tab, config_dict):
     """
@@ -1215,7 +1238,8 @@ async def nodriver_ibon_event_area_auto_select(tab, config_dict, area_keyword_it
     if area_keyword_item and len(area_keyword_item) > 0:
         try:
             # NOTE: area_keyword_item is already a SINGLE keyword string from upper layer
-            # Upper layer (line 11225) splits by comma using JSON parsing:
+            # Upper layer (nodriver_ibon_main) splits the keyword string by wrapping it in
+            # brackets and parsing with json.loads (not a plain comma split):
             #   Input: "\"5600\",\"5,600\""
             #   After JSON: ["5600", "5,600"]
             #   This function is called once per keyword: "5600" or "5,600"
@@ -1246,13 +1270,16 @@ async def nodriver_ibon_event_area_auto_select(tab, config_dict, area_keyword_it
                 sub_keywords = [kw.strip() for kw in keyword_item.split(' ') if kw.strip()]
                 is_match = all(sub_kw.lower() in row_text.lower() for sub_kw in sub_keywords)
 
+                # Collect every area this keyword hits: the select order
+                # (from bottom to top / center / random) picks among them below.
+                # Stopping at the first hit always took the top one (#416).
                 if is_match:
-                    # Keyword matched - IMMEDIATELY select and stop
-                    matched_areas = [area]
+                    matched_areas.append(area)
                     target_found = True
-                    debug.log(f"[IBON EVENT AREA KEYWORD] Keyword matched: '{keyword_item}'")
-                    debug.log(f"[IBON EVENT AREA SELECT] Selected area: {area['areaName']} (keyword match)")
-                    break
+
+            if target_found:
+                debug.log(f"[IBON EVENT AREA KEYWORD] Keyword '{keyword_item}' matched "
+                          f"{len(matched_areas)} area(s): {[a['areaName'] for a in matched_areas]}")
 
             # All keywords failed log
             if not target_found:
@@ -1383,7 +1410,7 @@ async def nodriver_ibon_area_auto_select(tab, config_dict, area_keyword_item="")
     ibon seat area auto-selection (NoDriver version)
 
     Handles seat area selection on UTK0201_000.aspx page after date selection.
-    Uses JavaScript for data extraction and CDP for clicking.
+    Uses CDP DOMSnapshot.capture_snapshot for data extraction and CDP for clicking.
 
     Args:
         tab: NoDriver tab object
@@ -1499,7 +1526,9 @@ async def nodriver_ibon_area_auto_select(tab, config_dict, area_keyword_item="")
 
         import time
         max_wait = 5  # Maximum wait (increased for page load after Cloudflare)
-        check_interval = 0.15  # Polling interval
+        # #322: 0.05 polling so detection reacts to render as soon as the table settles.
+        # Keep the stability guard below to avoid reading a half-rendered area table.
+        check_interval = 0.05  # Polling interval
         start_time = time.time()
         min_tr_count = 3  # Minimum TR elements to consider page loaded (header + at least 1 data row)
 
@@ -1555,7 +1584,7 @@ async def nodriver_ibon_area_auto_select(tab, config_dict, area_keyword_item="")
 
     # Phase 1: Extract all area data using DOMSnapshot (to pierce closed Shadow DOM)
     try:
-        # cdp already imported at function start (Line 10535)
+        # cdp is already imported at module level
 
         debug.log("[DOMSNAPSHOT] Capturing page structure for area extraction...")
 
@@ -1802,7 +1831,8 @@ async def nodriver_ibon_area_auto_select(tab, config_dict, area_keyword_item="")
     if area_keyword_item and len(area_keyword_item) > 0:
         try:
             # NOTE: area_keyword_item is already a SINGLE keyword string from upper layer
-            # Upper layer (line 10908) splits by comma using JSON parsing:
+            # Upper layer (nodriver_ibon_main) splits the keyword string by wrapping it in
+            # brackets and parsing with json.loads (not a plain comma split):
             #   Input: "\"5600\",\"5,600\""
             #   After JSON: ["5600", "5,600"]
             #   This function is called once per keyword: "5600" or "5,600"
@@ -1829,13 +1859,16 @@ async def nodriver_ibon_area_auto_select(tab, config_dict, area_keyword_item="")
                 sub_keywords = [kw.strip() for kw in keyword_item.split(' ') if kw.strip()]
                 is_match = all(sub_kw.lower() in row_text.lower() for sub_kw in sub_keywords)
 
+                # Collect every area this keyword hits: the select order
+                # (from bottom to top / center / random) picks among them below.
+                # Stopping at the first hit always took the top one (#416).
                 if is_match:
-                    # Keyword matched - IMMEDIATELY select and stop
-                    matched_areas = [area]
+                    matched_areas.append(area)
                     target_found = True
-                    debug.log(f"[IBON AREA KEYWORD] Keyword matched: '{keyword_item}'")
-                    debug.log(f"[IBON AREA SELECT] Selected area: {area['areaName']} (keyword match)")
-                    break
+
+            if target_found:
+                debug.log(f"[IBON AREA KEYWORD] Keyword '{keyword_item}' matched "
+                          f"{len(matched_areas)} area(s): {[a['areaName'] for a in matched_areas]}")
 
             # All keywords failed log
             if not target_found:
@@ -1884,7 +1917,7 @@ async def nodriver_ibon_area_auto_select(tab, config_dict, area_keyword_item="")
 
     # Phase 5: Click target area using CDP real-time coordinates
     try:
-        # cdp already imported at file start (Line 29)
+        # cdp is already imported at module level
 
         # Get backend_node_id from target area
         backend_node_id = target_area.get('backend_node_id')
@@ -1979,7 +2012,7 @@ async def nodriver_ibon_ticket_number_auto_select(tab, config_dict):
     try:
         # Step 1: Wait for SELECT element
         wait_result = await tab.evaluate('''
-            () => {
+            (() => {
                 return new Promise((resolve) => {
                     let attempts = 0;
                     const maxAttempts = 15;
@@ -2000,15 +2033,16 @@ async def nodriver_ibon_ticket_number_auto_select(tab, config_dict):
                         }
                     }, 100);
                 });
-            }
-        ''')
+            })();
+        ''', await_promise=True)
 
-        wait_parsed = util.parse_nodriver_result(wait_result)
-        if isinstance(wait_parsed, dict):
-            if wait_parsed.get('ready'):
-                debug.log(f"[TICKET DOM] SELECT element ready: {wait_parsed.get('selector_used')}")
+        # Must stay an IIFE: a bare arrow function evaluates to the function
+        # object, so the Promise never runs and await_promise has nothing to await.
+        if isinstance(wait_result, dict):
+            if wait_result.get('ready'):
+                debug.log(f"[TICKET DOM] SELECT element ready: {wait_result.get('selector_used')}")
             else:
-                debug.log(f"[TICKET DOM] {wait_parsed.get('error')}")
+                debug.log(f"[TICKET DOM] {wait_result.get('error')}")
 
         # Step 2: Extract all ticket types with their names and availability
         ticket_types_result = await tab.evaluate(f'''
@@ -2142,6 +2176,17 @@ async def nodriver_ibon_ticket_number_auto_select(tab, config_dict):
                     keyword_item = keyword_item.strip()
                     if not keyword_item:
                         continue
+
+                    # Exact name first: "預售票" must not lose to "預售票＋福利券"
+                    # just because the bundle row comes first.
+                    exact_kw = util.format_keyword_string(keyword_item)
+                    for ticket in filtered_tickets:
+                        if util.format_keyword_string(ticket.get('name', '')) == exact_kw:
+                            matched_ticket = ticket
+                            debug.log(f"[TICKET] Exact name matched: '{keyword_item}' -> {ticket.get('name', '')}")
+                            break
+                    if matched_ticket:
+                        break
 
                     for ticket in filtered_tickets:
                         ticket_name = ticket.get('name', '')
@@ -2580,7 +2625,7 @@ async def nodriver_ibon_auto_ocr(tab, config_dict, ocr, away_from_keyboard_enabl
     ''')
 
     if not ticket_ok:
-        # Retry with exponential backoff: 0.5s → 1.0s → 2.0s
+        # Retry with exponential backoff: 0.2s -> 0.4s (3 attempts, 2 waits)
         max_retries = 3
         is_ticket_number_assigned = False
         debug = util.create_debug_logger(config_dict)
@@ -2594,8 +2639,9 @@ async def nodriver_ibon_auto_ocr(tab, config_dict, ocr, away_from_keyboard_enabl
                 break
 
             if attempt < max_retries:
-                # Exponential backoff: delay = 0.5 * (2 ^ (attempt - 1))
-                delay = 0.5 * (2 ** (attempt - 1))
+                # #322: gentler backoff (selects already ensured by wait_for_select_elements)
+                # Exponential backoff: delay = 0.2 * (2 ^ (attempt - 1))
+                delay = 0.2 * (2 ** (attempt - 1))
                 debug.log(f"[TICKET RETRY] Attempt {attempt}/{max_retries} failed, waiting {delay}s (exponential backoff)")
                 await asyncio_sleep_with_pause_check(delay, config_dict)
 
@@ -2748,7 +2794,8 @@ async def nodriver_ibon_captcha(tab, config_dict, ocr):
             if not is_need_redo_ocr:
                 break
 
-            # Track failures and refresh captcha after 3 consecutive failures
+            # Track failures; after 3 consecutive failures dismiss any alert and wait
+            # (the captcha is not refreshed manually here)
             if is_need_redo_ocr:
                 fail_count += 1
                 total_fail_count += 1
@@ -2775,7 +2822,7 @@ async def nodriver_ibon_captcha(tab, config_dict, ocr):
                     # Manual refresh causes timing conflicts with auto-refresh
                     # await nodriver_ibon_refresh_captcha(tab, config_dict)  # REMOVED
                     await asyncio.sleep(random.uniform(0.8, 1.2))  # Wait for iBon's auto-refresh to complete
-                    fail_count = 0  # Reset consecutive counter after refresh
+                    fail_count = 0  # Reset consecutive counter after the alert dismiss and wait
 
             # Check if URL changed
             new_url, _ = await nodriver_current_url(tab)
@@ -3054,7 +3101,7 @@ async def nodriver_ibon_navigate_on_sold_out(tab, config_dict):
     - New format: ticket.ibon.com.tw/EventBuy/{eventId}/{sessionId}/{areaId}
       -> Navigate to: ticket.ibon.com.tw/Event/{eventId}/{sessionId}
     - Old format: orders.ibon.com.tw/application/UTK02/UTK0202_.aspx?PERFORMANCE_PRICE_AREA_ID=xxx
-      -> Navigate to: orders.ibon.com.tw/application/UTK02/UTK0201_000.aspx?PERFORMANCE_ID=xxx
+      -> Calls tab.back() to return to the previous page (the URL is not rebuilt)
 
     Args:
         tab: NoDriver tab object
@@ -3283,6 +3330,12 @@ async def nodriver_ibon_fill_verify_form(tab, config_dict, answer_list, fail_lis
 
     return is_answer_sent, fail_list
 
+def _get_ibon_card_prefix_length(label_text):
+    """Return the prefix length the /Vaildate/ label asks for, or the fallback."""
+    match = CONST_IBON_CARD_PREFIX_LENGTH_RE.search("".join((label_text or "").split()))
+    return int(match.group(1)) if match else CONST_IBON_CARD_PREFIX_LENGTH
+
+
 async def nodriver_ibon_card_vaildate(tab, config_dict):
     """
     Handle ibon cardholder-priority validation page (/Vaildate/...).
@@ -3298,29 +3351,46 @@ async def nodriver_ibon_card_vaildate(tab, config_dict):
         debug.log("[IBON VAILDATE] Already submitted for this URL, skipping")
         return False
 
-    prefix = config_dict.get("contact", {}).get("credit_card_prefix", "").strip()
-    if not prefix:
-        guess = config_dict.get("advanced", {}).get("user_guess_string", "").strip()
-        if guess:
-            prefix = guess.split(",")[0].strip().strip('"')
+    has_card_prefix = bool(config_dict.get("contact", {}).get("credit_card_prefix", "").strip())
+    guess = ""
+    if not has_card_prefix:
+        guess_string = config_dict.get("advanced", {}).get("user_guess_string", "").strip()
+        if guess_string:
+            guess = guess_string.split(",")[0].strip().strip('"')
 
-    if not prefix:
+    if not has_card_prefix and not guess:
         debug.log("[IBON VAILDATE] No credit_card_prefix configured, waiting for manual input")
         return False
 
     INPUT_CSS = "#content input[type='text']"
     SUBMIT_BTN_CSS = "#content a.btn"
-    prefix_js = json.dumps(prefix)
 
     try:
-        has_input = await tab.evaluate(f'''
+        # The label shares the input's .form-group and states the length;
+        # null means the input has not rendered yet.
+        label_text = await tab.evaluate(f'''
             (function() {{
-                return document.querySelector("{INPUT_CSS}") !== null;
+                const input = document.querySelector("{INPUT_CSS}");
+                if (!input) return null;
+                const group = input.closest(".form-group");
+                const label = group ? group.querySelector("label") : null;
+                return label ? (label.textContent || "") : "";
             }})()
         ''')
-        if not has_input:
+        if label_text is None:
             debug.log("[IBON VAILDATE] Input field not found yet")
             return False
+
+        if has_card_prefix:
+            required_length = _get_ibon_card_prefix_length(label_text)
+            prefix = get_card_prefix(config_dict, required_length)
+            if not prefix:
+                debug.log(f"[IBON VAILDATE] Page asks for {required_length} digits; the configured "
+                          f"prefix is shorter or not all digits, waiting for manual input")
+                return False
+        else:
+            prefix = guess
+        prefix_js = json.dumps(prefix)
 
         # Skip if already filled (page may have re-rendered)
         current_val = await tab.evaluate(f'''
@@ -3333,16 +3403,13 @@ async def nodriver_ibon_card_vaildate(tab, config_dict):
             debug.log(f"[IBON VAILDATE] Input already has value, skipping")
             return False
 
-        # Use Angular-compatible prototype setter so ngModel picks up the change
+        # Use the shared native setter so ngModel picks up the change
         fill_ok = await tab.evaluate(f'''
             (function() {{
-                var input = document.querySelector("{INPUT_CSS}");
+                {CONST_NATIVE_INPUT_SETTER_JS}
+                const input = document.querySelector("{INPUT_CSS}");
                 if (!input) return false;
-                var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-                setter.call(input, {prefix_js});
-                input.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                input.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                return input.value === {prefix_js};
+                return setNativeInputValue(input, {prefix_js});
             }})()
         ''')
 
@@ -4006,7 +4073,7 @@ async def nodriver_ibon_main(tab, url, config_dict, ocr, Captcha_Browser):
                         debug = util.create_debug_logger(config_dict)
                         debug.log("[IBON DATE] Date selection failed, reloading page...")
 
-                        auto_reload_interval = config_dict["advanced"].get("auto_reload_page_interval", 0)
+                        auto_reload_interval = util.get_reload_interval(config_dict)
                         if auto_reload_interval > 0:
                             await asyncio.sleep(auto_reload_interval)
 
@@ -4017,7 +4084,7 @@ async def nodriver_ibon_main(tab, url, config_dict, ocr, Captcha_Browser):
 
     if 'ibon.com.tw/error.html?' in url.lower():
         try:
-            tab.back()
+            await tab.back()
         except Exception as exc:
             pass
 
@@ -4193,7 +4260,7 @@ async def nodriver_ibon_main(tab, url, config_dict, ocr, Captcha_Browser):
                     debug = util.create_debug_logger(config_dict)
                     debug.log("[IBON ORDERS] No available areas found, page reload required")
 
-                    auto_reload_interval = config_dict["advanced"].get("auto_reload_page_interval", 0)
+                    auto_reload_interval = util.get_reload_interval(config_dict)
                     if auto_reload_interval > 0:
                         await asyncio.sleep(auto_reload_interval)
 
@@ -4237,7 +4304,7 @@ async def nodriver_ibon_main(tab, url, config_dict, ocr, Captcha_Browser):
                         await nodriver_ibon_navigate_on_sold_out(tab, config_dict)
 
                         # Wait before next check (FR-061: auto_reload_page_interval)
-                        auto_reload_interval = config_dict["advanced"].get("auto_reload_page_interval", 0)
+                        auto_reload_interval = util.get_reload_interval(config_dict)
                         if auto_reload_interval > 0:
                             debug.log(f"[AUTO RELOAD] Waiting {auto_reload_interval} seconds before next check...")
                             await asyncio.sleep(auto_reload_interval)
@@ -4270,7 +4337,7 @@ async def nodriver_ibon_main(tab, url, config_dict, ocr, Captcha_Browser):
                                 break
 
                             if attempt < max_retries:
-                                delay = 0.5 * (2 ** (attempt - 1))
+                                delay = 0.2 * (2 ** (attempt - 1))
                                 debug.log(f"[TICKET RETRY] Attempt {attempt}/{max_retries} failed, waiting {delay}s (exponential backoff)")
                                 await asyncio_sleep_with_pause_check(delay, config_dict)
 
@@ -4305,7 +4372,7 @@ async def nodriver_ibon_main(tab, url, config_dict, ocr, Captcha_Browser):
                             await nodriver_ibon_navigate_on_sold_out(tab, config_dict)
 
                             # Wait before next check (FR-061: auto_reload_page_interval)
-                            auto_reload_interval = config_dict["advanced"].get("auto_reload_page_interval", 0)
+                            auto_reload_interval = util.get_reload_interval(config_dict)
                             if auto_reload_interval > 0:
                                 debug.log(f"[AUTO RELOAD] Waiting {auto_reload_interval} seconds before next check...")
                                 await asyncio.sleep(auto_reload_interval)
@@ -4354,7 +4421,7 @@ async def nodriver_ibon_main(tab, url, config_dict, ocr, Captcha_Browser):
                         await nodriver_ibon_navigate_on_sold_out(tab, config_dict)
 
                         # Wait before next check (FR-061: auto_reload_page_interval)
-                        auto_reload_interval = config_dict["advanced"].get("auto_reload_page_interval", 0)
+                        auto_reload_interval = util.get_reload_interval(config_dict)
                         if auto_reload_interval > 0:
                             debug.log(f"[AUTO RELOAD] Waiting {auto_reload_interval} seconds before next check...")
                             await asyncio.sleep(auto_reload_interval)
@@ -4399,7 +4466,7 @@ async def nodriver_ibon_main(tab, url, config_dict, ocr, Captcha_Browser):
                                 break
 
                             if attempt < max_retries:
-                                delay = 0.5 * (2 ** (attempt - 1))
+                                delay = 0.2 * (2 ** (attempt - 1))
                                 debug.log(f"[TICKET RETRY] Attempt {attempt}/{max_retries} failed, waiting {delay}s")
                                 await asyncio_sleep_with_pause_check(delay, config_dict)
 
@@ -4420,7 +4487,7 @@ async def nodriver_ibon_main(tab, url, config_dict, ocr, Captcha_Browser):
                             await nodriver_ibon_navigate_on_sold_out(tab, config_dict)
 
                             # Wait before next check (FR-061: auto_reload_page_interval)
-                            auto_reload_interval = config_dict["advanced"].get("auto_reload_page_interval", 0)
+                            auto_reload_interval = util.get_reload_interval(config_dict)
                             if auto_reload_interval > 0:
                                 debug.log(f"[AUTO RELOAD] Waiting {auto_reload_interval} seconds before next check...")
                                 await asyncio.sleep(auto_reload_interval)
@@ -4503,7 +4570,7 @@ async def nodriver_ibon_main(tab, url, config_dict, ocr, Captcha_Browser):
                     debug.log("[NEW EVENT] No available ticket areas found, page reload required")
 
                     # Use auto_reload_page_interval setting
-                    auto_reload_interval = config_dict["advanced"].get("auto_reload_page_interval", 0)
+                    auto_reload_interval = util.get_reload_interval(config_dict)
                     if auto_reload_interval > 0:
                         await asyncio.sleep(auto_reload_interval)
 
@@ -4551,7 +4618,7 @@ async def nodriver_ibon_main(tab, url, config_dict, ocr, Captcha_Browser):
                     break
 
                 if attempt < max_retries:
-                    delay = 0.5 * (2 ** (attempt - 1))
+                    delay = 0.2 * (2 ** (attempt - 1))
                     debug.log(f"[TICKET RETRY] Attempt {attempt}/{max_retries} failed, waiting {delay}s (exponential backoff)")
                     await asyncio_sleep_with_pause_check(delay, config_dict)
 
@@ -4668,7 +4735,7 @@ async def nodriver_ibon_main(tab, url, config_dict, ocr, Captcha_Browser):
                         debug.log("[IBON AREA] No available ticket areas found, page reload required")
 
                         # Use auto_reload_page_interval setting
-                        auto_reload_interval = config_dict["advanced"].get("auto_reload_page_interval", 0)
+                        auto_reload_interval = util.get_reload_interval(config_dict)
                         if auto_reload_interval > 0:
                             await asyncio.sleep(auto_reload_interval)
 
@@ -4709,7 +4776,7 @@ async def nodriver_ibon_main(tab, url, config_dict, ocr, Captcha_Browser):
                             break
 
                         if attempt < max_retries:
-                            delay = 0.5 * (2 ** (attempt - 1))
+                            delay = 0.2 * (2 ** (attempt - 1))
                             debug.log(f"[TICKET RETRY] Attempt {attempt}/{max_retries} failed, waiting {delay}s (exponential backoff)")
                             await asyncio_sleep_with_pause_check(delay, config_dict)
 
@@ -4764,8 +4831,8 @@ async def nodriver_ibon_main(tab, url, config_dict, ocr, Captcha_Browser):
                             #is_button_clicked = press_button(tab, By.CSS_SELECTOR, 'a.btn.btn-primary')
                             # plan-B, easy and better than plan-A
                             try:
-                                tab.back()
-                                tab.reload()
+                                await tab.back()
+                                await tab.reload()
                             except Exception as exc:
                                 pass
 

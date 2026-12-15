@@ -22,7 +22,7 @@ CONST_RANDOM = "random"
 # Keyword delimiter constants (Issue #23)
 CONST_KEYWORD_DELIMITER = ';'  # New delimiter (semicolon)
 
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36"
 
 def get_ip_address():
     gethostname = None
@@ -109,6 +109,34 @@ def get_app_root():
     return app_root
 
 
+# ===== Multi-instance support =====
+# Each bot process owns an instance id (derived from its config filename).
+# State files (pause flag, last URL, online answer) resolve through
+# get_instance_state_path() so concurrent instances do not clobber each other.
+# The "default" instance keeps legacy root paths for backward compatibility.
+
+CONST_DEFAULT_INSTANCE_ID = "default"
+_instance_id = CONST_DEFAULT_INSTANCE_ID
+
+def set_instance_id(instance_id):
+    global _instance_id
+    if instance_id and re.match(r'^[A-Za-z0-9_-]{1,32}$', instance_id):
+        _instance_id = instance_id
+        return True
+    return False
+
+def get_instance_id():
+    return _instance_id
+
+def get_instance_state_path(filename):
+    app_root = get_app_root()
+    if _instance_id == CONST_DEFAULT_INSTANCE_ID:
+        return os.path.join(app_root, filename)
+    instance_dir = os.path.join(app_root, "instances", _instance_id)
+    os.makedirs(instance_dir, exist_ok=True)
+    return os.path.join(instance_dir, filename)
+
+
 def format_keyword_for_display(keyword_string):
     """
     Format JSON keyword string for GUI display.
@@ -176,9 +204,8 @@ def is_text_match_keyword(keyword_string, text, config_dict=None):
     Check if text matches any keyword in keyword_string.
 
     Args:
-        keyword_string: Keyword string or array
-            - String: Use semicolon (;) as delimiter
-            - Array: Use directly
+        keyword_string: Keyword string, semicolon (;) delimited.
+            Lists are not supported.
         text: Text to match
         config_dict: Optional config dictionary (reserved for future use)
 
@@ -245,35 +272,6 @@ def write_string_to_file(filename, data):
 
     if not outfile is None:
         outfile.write("%s" % data)
-
-def save_url_to_file(remote_url, CONST_MAXBOT_ANSWER_ONLINE_FILE, force_write = False, timeout=0.5):
-    html_text = ""
-    if len(remote_url) > 0:
-        html_result = None
-        try:
-            html_result = requests.get(remote_url , timeout=timeout, allow_redirects=False)
-        except Exception as exc:
-            html_result = None
-            #print(exc)
-        if not html_result is None:
-            status_code = html_result.status_code
-            #print("status_code:", status_code)
-            if status_code == 200:
-                html_text = html_result.text
-                #print("html_text:", html_text)
-
-    is_write_to_file = False
-    if force_write:
-        is_write_to_file = True
-    if len(html_text) > 0:
-        is_write_to_file = True
-
-    if is_write_to_file:
-        html_text = format_config_keyword_for_json(html_text)
-        working_dir = get_app_root()
-        target_path = os.path.join(working_dir, CONST_MAXBOT_ANSWER_ONLINE_FILE)
-        write_string_to_file(target_path, html_text)
-    return is_write_to_file
 
 
 def play_mp3_async(sound_filename):
@@ -1293,6 +1291,37 @@ def create_debug_logger(config_dict=None, enabled=None):
     return DebugLogger(config_dict, enabled)
 
 
+def get_reload_interval(config_dict, default=0):
+    """Return the seconds to wait before the next auto reload.
+
+    With the range setting on, auto_reload_page_interval is the lower bound
+    and auto_reload_page_interval_max the upper bound, and each call draws a
+    new value. Anything that is not a valid range returns the interval as is,
+    so 0 still means reload disabled and a hand-edited value behaves as before.
+
+    Args:
+        config_dict: Configuration dictionary
+        default: Value used when auto_reload_page_interval is missing
+
+    Returns:
+        The wait in seconds, or the configured value unchanged
+    """
+    advanced = config_dict.get("advanced", {})
+    interval = advanced.get("auto_reload_page_interval", default)
+    if not advanced.get("auto_reload_page_interval_range", False):
+        return interval
+
+    upper = advanced.get("auto_reload_page_interval_max", 0)
+    for value in (interval, upper):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return interval
+    if not 0 < interval < upper:
+        return interval
+
+    # Clamp because rounding can step outside a very narrow range.
+    return max(interval, min(upper, round(random.uniform(interval, upper), 2)))
+
+
 def parse_keyword_string_to_array(keyword_string):
     """
     Parse keyword string to array using JSON format.
@@ -1465,10 +1494,12 @@ def get_answer_list_from_user_guess_string(config_dict, CONST_MAXBOT_ANSWER_ONLI
             local_array = []
 
     # load from internet.
+    # Resolve per-instance path so concurrent instances read their own answers.
     user_guess_string = ""
-    if os.path.exists(CONST_MAXBOT_ANSWER_ONLINE_FILE):
+    answer_file_path = get_instance_state_path(CONST_MAXBOT_ANSWER_ONLINE_FILE)
+    if os.path.exists(answer_file_path):
         try:
-            with open(CONST_MAXBOT_ANSWER_ONLINE_FILE, "r") as text_file:
+            with open(answer_file_path, "r") as text_file:
                 user_guess_string = text_file.readline()
         except Exception as e:
             pass
@@ -1480,7 +1511,8 @@ def get_answer_list_from_user_guess_string(config_dict, CONST_MAXBOT_ANSWER_ONLI
         except Exception as exc:
             online_array = []
 
-    return local_array + online_array
+    # An unquoted number parses to int; callers strip() and compare strings.
+    return [str(item) for item in local_array + online_array]
 
 def extract_answer_by_question_pattern(answer_list, question_text):
     """
@@ -2077,10 +2109,13 @@ def kktix_get_event_code(url):
     #print('event_code:',event_code)
     return event_code
 
-def launch_maxbot(script_name="nodriver_tixcraft", filename="", homepage="", kktix_account = "", kktix_password="", window_size="", headless=""):
+def launch_maxbot(script_name="nodriver_tixcraft", filename="", homepage="", kktix_account = "", kktix_password="", window_size="", headless="", instance=""):
     cmd_argument = []
     if len(filename) > 0:
         cmd_argument.append('--input=' + filename)
+    if len(instance) > 0:
+        # Override instance id (e.g. second run of the same profile)
+        cmd_argument.append('--instance=' + instance)
     if len(homepage) > 0:
         cmd_argument.append('--homepage=' + homepage)
     if len(kktix_account) > 0:
@@ -2096,15 +2131,21 @@ def launch_maxbot(script_name="nodriver_tixcraft", filename="", homepage="", kkt
     if hasattr(sys, 'frozen'):
         print("execute in frozen mode")
         # check platform here.
-        cmd = './' + script_name + ' '.join(cmd_argument)
+        binary_name = script_name
         if platform.system() == 'Darwin':
             print("execute MacOS python script")
         if platform.system() == 'Linux':
             print("execute linux binary")
         if platform.system() == 'Windows':
             print("execute .exe binary.")
-            cmd = script_name + '.exe ' + ' '.join(cmd_argument)
-        subprocess.Popen(cmd, shell=True, cwd=working_dir)
+            binary_name = script_name + '.exe'
+        # Pass argv as a list (shell=False). A shell command string is split on
+        # spaces, so any install path containing one truncates --input= and the
+        # child exits with "unrecognized arguments" (issue #378). The binary
+        # needs an absolute path: cwd= sets the child's directory but does not
+        # affect how the executable itself is resolved.
+        binary_path = os.path.join(working_dir, binary_name)
+        subprocess.Popen([binary_path] + cmd_argument, cwd=working_dir)
     else:
         interpreter_binary = sys.executable
         print("execute in shell mode.")
@@ -2124,7 +2165,7 @@ def parse_nodriver_result(result):
     將 [['key', {'type': 'type', 'value': value}], ...] 轉換為標準 dict
     """
     # DEBUG 訊息
-    debug_enabled = False  # 暫時啟用除錯來找出問題
+    debug_enabled = False  # set True to print the raw and parsed values
 
     if debug_enabled:
         print(f"DEBUG parse_nodriver_result: 輸入類型 {type(result)}, 長度: {len(result) if isinstance(result, (list, dict)) else 'N/A'}")
@@ -2523,7 +2564,7 @@ async def verify_cf_with_templates(tab, templates: list = None, show_debug: bool
 
 # ============================================================
 # ibon live.map - skip area selection page (fast-path)
-# Ref: docs/13-platform-research/ibon-livemap-optimization.md
+# Ref: docs/internal/platform-research/ibon-livemap-optimization.md
 # ============================================================
 
 IBON_LIVEMAP_CDN_BASE = "https://qwareticket-asysimg.azureedge.net/QWARE_TICKET/images/Temp"

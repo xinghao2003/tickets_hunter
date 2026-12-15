@@ -1,7 +1,8 @@
 # 專案架構概覽
 
 **文件說明**：介紹 Tickets Hunter 專案的整體架構、核心程式模組與檔案組織結構
-**最後更新**：2026-06-02
+**目標受眾**：開發者。一般使用者請改看 [guide/](../../guide/README.md)
+**最後更新**：2026-11-11
 
 ---
 
@@ -70,11 +71,12 @@ debug.log("[TAG] message")
 | **FamiTicket** | 80% | 全家網票務 |
 | **FunOne** | 92% | 台灣平台 |
 
-### 部分支援（2 個平台）⚠️
+### 部分支援（3 個平台）⚠️
 | 平台 | 完成度 | 說明 |
 |------|--------|------|
 | **Cityline** | 85% | 香港平台，進行中 |
 | **FANSI GO** | 58% | 台灣平台，基本功能 |
+| **中職售票** | 未實測 | 中信兄弟／味全龍／富邦悍將，以及同系統的籃球隊中信特攻／富邦勇士，寬宏 UTK 系統 RWD 版，併入 `kham.py`；尚未真站實測（中信特攻頁面選擇器已於 2026-10-30 未登入比對） |
 
 ### 未實作（1 個平台）❌
 | 平台 | 完成度 | 說明 |
@@ -87,14 +89,14 @@ debug.log("[TAG] message")
 
 **遵循憲法第 I 條 ZenDriver First 原則**
 
-### 優先級 1：ZenDriver（推薦）
+### 優先順序 1：ZenDriver（推薦）
 - **特色**：最強反偵測，進階規避能力
 - **適用**：所有票務網站（推薦預設選擇）
-- **要求**：Python 3.10+，async/await
+- **要求**：Python 3.11（建議 3.11.9），async/await
 - **維護狀態**：✅ 積極開發，接受新功能與 Bug 修復
 - **備注**：zendriver 是 nodriver 的活躍 fork，設定值 `webdriver_type: "nodriver"` 保持不變
 
-### 優先級 2：Chrome（維護模式）
+### 優先順序 2：Chrome（維護模式）
 - **特色**：傳統同步架構，API 穩定
 - **適用**：尚未移植至 ZenDriver 的平台（如 Urbtix）
 - **維護狀態**：⚠️ 僅嚴重錯誤修復，不接受新功能
@@ -149,7 +151,7 @@ tickets_hunter/
 │   │   ├── kktix.py              # KKTIX
 │   │   ├── ticketplus.py         # TicketPlus
 │   │   ├── ibon.py               # iBon
-│   │   ├── kham.py               # KHAM / 年代 / UDN
+│   │   ├── kham.py               # KHAM / 年代 / UDN / 中職售票
 │   │   ├── famiticket.py         # FamiTicket
 │   │   ├── funone.py             # FunOne
 │   │   ├── cityline.py           # Cityline
@@ -189,7 +191,7 @@ tickets_hunter/
 ### Python 版本
 | 版本 | 狀態 | 說明 |
 |------|------|------|
-| **Python 3.10** | ✅ 推薦 | 完整支援 |
+| Python 3.10 | ❌ 不支援 | Pillow 13、tornado 6.6 需要 3.11 以上 |
 | **Python 3.11** | ✅ 推薦 | 完整支援 |
 | **Python 3.12** | ⚠️ 可能支援 | 部分套件相容性待驗證 |
 | Python 3.13+ | ❌ 不支援 | ddddocr 不相容 |
@@ -221,7 +223,7 @@ tickets_hunter/
 ### ❌ 禁止存取
 - `/node_modules/` - Node.js 依賴包
 - `/.git/` - Git 版本控制
-- `*.log` - 日誌檔案
+- `*.log` - 記錄檔案
 - `*.tmp` - 暫存檔案
 - `/webdriver/*/data/**` - 瀏覽器擴充套件內部資料
 
@@ -243,10 +245,10 @@ development_guide.md  ← 開發規範指南（檢查清單 + 拆分原則）
 
 | 原則 | 關鍵字 | 說明 |
 |------|--------|------|
-| **I. ZenDriver First** | 技術優先級 | ZenDriver > Chrome（維護模式） |
+| **I. ZenDriver First** | 技術優先順序 | ZenDriver > Chrome（維護模式） |
 | **II. 資料結構優先** | 設計先行 | 結構決定一切 |
 | **III. 三問法則** | 決策守門 | 核心？簡單？相容？ |
-| **IV. 單一職責** | 函數設計 | 小函數組合 |
+| **IV. 單一職責** | 函式設計 | 小函式組合 |
 | **V. 設定驅動** | 使用者友善 | settings.json 控制所有行為 |
 
 **完整設計原則**：詳見專案內部文件
@@ -258,4 +260,4 @@ development_guide.md  ← 開發規範指南（檢查清單 + 拆分原則）
 - [設定指南](./setup.md) - 安裝與環境設定
 - [標準功能定義](../02-development/ticket_automation_standard.md) - 12 階段標準
 - [開發規範](../02-development/development_guide.md) - 開發指南
-- [函數結構](../02-development/structure.md) - 函數索引
+- [函式結構](../02-development/structure.md) - 函式索引

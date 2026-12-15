@@ -32,6 +32,10 @@ const auto_press_next_step_button = document.querySelector('#auto_press_next_ste
 const max_dwell_time = document.querySelector('#max_dwell_time');
 
 const auto_reload_page_interval = document.querySelector('#auto_reload_page_interval');
+const auto_reload_page_interval_range = document.querySelector('#auto_reload_page_interval_range');
+const auto_reload_page_interval_max = document.querySelector('#auto_reload_page_interval_max');
+const auto_reload_page_interval_max_group = document.querySelector('#auto_reload_page_interval_max_group');
+const auto_reload_page_interval_range_error = document.querySelector('#auto_reload_page_interval_range_error');
 const tixcraft_soft_block_delay = document.querySelector('#tixcraft_soft_block_delay');
 const tixcraft_allow_less_tickets = document.querySelector('#tixcraft_allow_less_tickets');
 const reset_browser_interval = document.querySelector('#reset_browser_interval');
@@ -69,6 +73,7 @@ const tixcraft_sid = document.querySelector('#tixcraft_sid');
 const ibonqware = document.querySelector('#ibonqware');
 const funone_session_cookie = document.querySelector('#funone_session_cookie');
 const fansigo_cookie = document.querySelector('#fansigo_cookie');
+const cpbl_cookie = document.querySelector('#cpbl_cookie');
 const fansigo_account = document.querySelector('#fansigo_account');
 const fansigo_password = document.querySelector('#fansigo_password');
 const facebook_account = document.querySelector('#facebook_account');
@@ -77,6 +82,7 @@ const fami_account = document.querySelector('#fami_account');
 const kham_account = document.querySelector('#kham_account');
 const ticket_account = document.querySelector('#ticket_account');
 const udn_account = document.querySelector('#udn_account');
+const cpbl_account = document.querySelector('#cpbl_account');
 const ticketplus_account = document.querySelector('#ticketplus_account');
 const cityline_account = document.querySelector('#cityline_account');
 const urbtix_account = document.querySelector('#urbtix_account');
@@ -89,6 +95,7 @@ const fami_password = document.querySelector('#fami_password');
 const kham_password = document.querySelector('#kham_password');
 const ticket_password = document.querySelector('#ticket_password');
 const udn_password = document.querySelector('#udn_password');
+const cpbl_password = document.querySelector('#cpbl_password');
 const ticketplus_password = document.querySelector('#ticketplus_password');
 const discount_code = document.querySelector('#discount_code');
 const urbtix_password = document.querySelector('#urbtix_password');
@@ -325,7 +332,7 @@ function applyOrRestore(selector, property, englishValue) {
 function renderReadmePane() {
     const englishHtml = `
 <div class="alert alert-info" role="alert">
-  <p class="mb-0"><strong>Version</strong>: Tickets Hunter (2026.06.03) | <strong>Technical support</strong>: Claude Code AI-assisted development</p>
+  <p class="mb-0"><strong>Version</strong>: Tickets Hunter (2026.12.05) | <strong>Technical support</strong>: Claude Code AI-assisted development</p>
 </div>
 
 <div class="accordion mb-3" id="devStatusAccordion">
@@ -436,6 +443,11 @@ function renderBasicTabTranslations() {
   <button type="button" class="btn btn-outline-primary btn-sm me-2 mb-2" onclick="fillHomepage('https://kham.com.tw')">Kham</button>
   <button type="button" class="btn btn-outline-primary btn-sm me-2 mb-2" onclick="fillHomepage('https://ticket.com.tw')">Ticket.com.tw</button>
   <button type="button" class="btn btn-outline-primary btn-sm me-2 mb-2" onclick="fillHomepage('https://tickets.udnfunlife.com')">UDN</button>
+  <button type="button" class="btn btn-outline-primary btn-sm me-2 mb-2" onclick="fillHomepage('https://tix.ctbcsports.com/BROTHERS')">CTBC Brothers</button>
+  <button type="button" class="btn btn-outline-primary btn-sm me-2 mb-2" onclick="fillHomepage('https://tix.wdragons.com')">Wei Chuan Dragons</button>
+  <button type="button" class="btn btn-outline-primary btn-sm me-2 mb-2" onclick="fillHomepage('https://guardians.fami.life')">Fubon Guardians</button>
+  <button type="button" class="btn btn-outline-primary btn-sm me-2 mb-2" onclick="fillHomepage('https://tix.ctbcsports.com/DEA')">CTBC DEA</button>
+  <button type="button" class="btn btn-outline-primary btn-sm me-2 mb-2" onclick="fillHomepage('https://tix.fubonbraves.com')">Fubon Braves</button>
   <button type="button" class="btn btn-outline-primary btn-sm me-2 mb-2" onclick="fillHomepage('https://ticketplus.com.tw')">TicketPlus</button>
   <button type="button" class="btn btn-outline-primary btn-sm me-2 mb-2" onclick="fillHomepage('https://tickets.funone.io')">FunOne Tickets</button>
   <button type="button" class="btn btn-outline-primary btn-sm me-2 mb-2" onclick="fillHomepage('https://go.fansi.me')">FANSI GO</button>
@@ -447,7 +459,9 @@ function renderBasicTabTranslations() {
   <button type="button" class="btn btn-outline-secondary btn-sm me-2 mb-2" onclick="fillHomepage('https://www.cityline.com')">Cityline</button>
   <button type="button" class="btn btn-outline-secondary btn-sm me-2 mb-2" onclick="fillHomepage('https://hotshow.hkticketing.com/')">HKTicketing</button>
   <button type="button" class="btn btn-outline-secondary btn-sm me-2 mb-2" onclick="fillHomepage('https://www.galaxymacau.com')">Galaxy Macau</button>
+  <button type="button" class="btn btn-outline-secondary btn-sm me-2 mb-2" onclick="fillHomepage('https://www.golive-asia.com')">Go Live Asia</button>
   <button type="button" class="btn btn-outline-secondary btn-sm me-2 mb-2" onclick="fillHomepage('https://www.ticketmaster.sg')">Ticketmaster Singapore</button>
+  <button type="button" class="btn btn-outline-secondary btn-sm me-2 mb-2" onclick="fillHomepage('https://www.ticketmaster.ph')">Ticketmaster Philippines</button>
   <button type="button" class="btn btn-outline-secondary btn-sm me-2 mb-2" onclick="fillHomepage('https://www.ticketek.com.au')">Ticketek Australia</button>
 </div>`);
     applyOrRestore('#refresh_datetime', 'placeholder', 'YYYY/MM/DD HH:MM:SS');
@@ -528,6 +542,10 @@ function renderAdvancedTabTranslations() {
     setRowLabelForField('telegram_chat_id', fieldLabel('Telegram chat ID', 'telegram_chat_id'));
     setRowLabelForField('notification_message', 'Notification message');
     setRowLabelForField('auto_reload_page_interval', fieldLabel('Auto reload interval (sec)', 'auto_reload_page_interval'));
+    setSwitchLabelForInput('auto_reload_page_interval_range', 'Interval range');
+    applyOrRestore('#auto_reload_page_interval_max', 'placeholder', 'Max seconds');
+    applyOrRestore('#auto_reload_page_interval_max', 'aria-label', 'Interval range maximum in seconds');
+    updateReloadRangeUi();
     setRowLabelForField('tixcraft_soft_block_delay', fieldLabel('TixCraft soft-block delay (sec)', 'tixcraft_soft_block_delay'));
     setRowLabelForField('tixcraft_allow_less_tickets', fieldLabel('Buy fewer TixCraft tickets if needed', 'tixcraft_allow_less_tickets'));
     setRowLabelForField('reset_browser_interval', fieldLabel('Browser restart interval (sec)', 'reset_browser_interval'));
@@ -549,6 +567,7 @@ function renderAdvancedTabTranslations() {
 
     applyOrRestore('#btn_test_discord_webhook', 'textContent', 'Test');
     applyOrRestore('#btn_test_telegram', 'textContent', 'Test');
+    updateTelegramTokenToggle();
     applyOrRestore('#notification_message', 'placeholder', 'Leave empty to use the default English notification');
     applyOrRestore('#discord_webhook_url', 'placeholder', 'https://discord.com/api/webhooks/...');
     applyOrRestore('#telegram_bot_token', 'placeholder', '123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11');
@@ -559,7 +578,7 @@ function renderAdvancedTabTranslations() {
 
     setNearestFormText('notification_message', 'This message will be sent to both Discord and Telegram when tickets are found. Leave it empty to keep the default message.');
     setNearestFormText('tixcraft_soft_block_delay', 'Applies only to the TixCraft, TeamEar, and Indievox soft-block white screen. Leave it empty to keep the default randomized delay.');
-    setNearestFormText('tixcraft_allow_less_tickets', 'Applies only to TixCraft, TeamEar, and Indievox. When enabled, Tickets Hunter buys the largest available count below your configured ticket count if the exact count is unavailable.');
+    setNearestFormText('tixcraft_allow_less_tickets', 'Applies to TixCraft, TeamEar, Indievox, and Ticketmaster. When enabled, Tickets Hunter buys the largest available count below your configured ticket count if the exact count is unavailable.');
     setNearestFormText('ocr_captcha_use_universal', 'When enabled, Tickets Hunter uses the self-trained OCR model instead of the upstream ddddocr model and beta configuration.');
     setNearestFormText('ocr_model_path', 'Path to the custom OCR model <strong>folder</strong>. The folder must contain <code>custom.onnx</code> and <code>charsets.json</code>. Relative paths are supported. If left empty, the built-in ddddocr model is used.');
 
@@ -568,6 +587,13 @@ function renderAdvancedTabTranslations() {
   <path d="M8.982 1.566a1.13 1.13 0 0 0-1.96 0L.165 13.233c-.457.778.091 1.767.98 1.767h13.713c.889 0 1.438-.99.98-1.767L8.982 1.566zM8 5c.535 0 .954.462.9.995l-.35 3.507a.552.552 0 0 1-1.1 0L7.1 5.995A.905.905 0 0 1 8 5zm.002 6a1 1 0 1 1 0 2 1 1 0 0 1 0-2z"/>
 </svg>
 <strong>Tixcraft refresh warning:</strong> Refresh intervals below 8 seconds may trigger a temporary IP soft block. Use 8 seconds or more, or distribute requests across different networks or devices.
+<button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>`);
+
+    applyOrRestore('#tixcraft-reload-disabled-warning', 'innerHTML', `
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" class="bi bi-exclamation-triangle-fill me-2" viewBox="0 0 16 16">
+  <path d="M8.982 1.566a1.13 1.13 0 0 0-1.96 0L.165 13.233c-.457.778.091 1.767.98 1.767h13.713c.889 0 1.438-.99.98-1.767L8.982 1.566zM8 5c.535 0 .954.462.9.995l-.35 3.507a.552.552 0 0 1-1.1 0L7.1 5.995A.905.905 0 0 1 8 5zm.002 6a1 1 0 1 1 0 2 1 1 0 0 1 0-2z"/>
+</svg>
+<strong>Tixcraft date/area auto refresh disabled:</strong> When the refresh interval is not a number above 0 (for example 0 or empty), date and area pages are not reloaded when nothing can be selected (sale not started, sold out, or no keyword match). Reloads on the ticket page when the ticket count is unavailable, and on Ticketmaster after 30 failed ticket-count attempts, work as before and happen right away when the interval is 0. Use 8 seconds or more to keep refreshing.
 <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>`);
 }
 
@@ -593,22 +619,27 @@ function renderVerificationTabTranslations() {
     }
     applyOrRestore('#detected-question-alert p.mb-2', 'innerHTML', '<strong>Question:</strong>');
     applyOrRestore('#detected-question-alert small.text-muted', 'innerHTML', `${INFO_ICON_SVG}Tip: if auto-answer fails, search above and then copy the result into the custom answer dictionary field.`);
+
+    applyOrRestore('#question-instance-row > label', 'textContent', 'Answer target instance');
+    applyOrRestore('#question-instance-row .form-text', 'textContent', 'Defaults to the active tab; pick another running instance to monitor its pending question.');
 }
 
 function renderAutofillTabTranslations() {
     applyOrRestore('#autofill-tab-pane .card-header h6', 'textContent', 'Shared personal information');
     setRowLabelForField('real_name', 'Full name');
     setRowLabelForField('phone', 'Mobile number');
-    setRowLabelForField('credit_card_prefix', 'First 6 digits of card');
+    setRowLabelForField('credit_card_prefix', 'Card number prefix (digits)');
     applyOrRestore('#real_name', 'placeholder', 'Enter your legal name');
     applyOrRestore('#phone', 'placeholder', 'Example: 0912345678');
-    applyOrRestore('#credit_card_prefix', 'placeholder', 'Example: 412345');
-    setNearestFormText('credit_card_prefix', 'Some platforms may require the first 6 digits of the credit card for verification.');
+    applyOrRestore('#credit_card_prefix', 'placeholder', 'Example: 412345 or 41234567');
+    setNearestFormText('credit_card_prefix', 'Some platforms may require a card number prefix for verification; enter the number of leading digits required by the event.');
 
     setRowLabelForField('tixcraft_sid', fieldLabel('Tixcraft family cookie (TIXUISID / IVUISID / TIXPUISID)', 'tixcraft_sid'));
     setRowLabelForField('ibonqware', fieldLabel('iBon cookie ibonqware', 'ibonqware'));
     setRowLabelForField('funone_session_cookie', fieldLabel('FunOne cookie (ticket_session)', 'funone_session_cookie'));
     setRowLabelForField('fansigo_cookie', fieldLabel('FANSI GO cookie (FansiAuthInfo)', 'fansigo_cookie'));
+    setRowLabelForField('cpbl_cookie', fieldLabel('CPBL ticketing cookie', 'cpbl_cookie'));
+    setNearestFormText('cpbl_cookie', 'For CTBC Brothers, Wei Chuan Dragons and Fubon Guardians, plus CTBC DEA and Fubon Braves (basketball) on the same system. Takes priority over the account and password; only cookies for the current site are set.');
     setRowLabelForField('discount_code', fieldLabel('Discount / member code', 'discount_code'));
 
     setInputGroupTexts('fansigo_account', ['Email', 'Password']);
@@ -618,10 +649,12 @@ function renderAutofillTabTranslations() {
     setInputGroupTexts('kham_account', ['Account', 'Password']);
     setInputGroupTexts('ticket_account', ['Account', 'Password']);
     setInputGroupTexts('udn_account', ['Account', 'Password']);
+    setInputGroupTexts('cpbl_account', ['Account (ID or passport no.)', 'Password']);
     setInputGroupTexts('ticketplus_account', ['Account', 'Password']);
     setInputGroupTexts('cityline_account', ['Email']);
     setInputGroupTexts('urbtix_account', ['Account', 'Password']);
     setInputGroupTexts('hkticketing_account', ['Account', 'Password']);
+    setInputGroupTexts('goliveasia_account', ['Account', 'Password']);
 
     applyOrRestore('#cityline_account', 'placeholder', 'Enter your email address');
     setRowLabelForField('fansigo_account', 'FANSI GO');
@@ -631,10 +664,13 @@ function renderAutofillTabTranslations() {
     setRowLabelForField('kham_account', 'Kham');
     setRowLabelForField('ticket_account', 'Ticket.com.tw');
     setRowLabelForField('udn_account', 'UDN');
+    setRowLabelForField('cpbl_account', 'CPBL ticketing');
+    setNearestFormText('cpbl_account', 'For CTBC Brothers, Wei Chuan Dragons and Fubon Guardians, plus CTBC DEA and Fubon Braves (basketball) on the same system');
     setRowLabelForField('ticketplus_account', 'TicketPlus');
     setRowLabelForField('cityline_account', 'Cityline');
     setRowLabelForField('urbtix_account', 'URBTIX');
     setRowLabelForField('hkticketing_account', 'HKTICKETING');
+    setRowLabelForField('goliveasia_account', 'Go Live Asia');
     applyOrRestore('#cityline-login-hint .col', 'innerHTML', `
 <strong>Cityline login notes (semi-automatic mode):</strong>
 <ol class="mb-0 mt-2">
@@ -658,10 +694,20 @@ function renderAutofillTabTranslations() {
             restoreNodeValue('hkticketing-warning', hkticketingWarning, 'innerHTML');
         }
     }
+    const goliveasiaWarning = goliveasia_account?.closest('.row')?.querySelector('.alert');
+    if (goliveasiaWarning) {
+        if (currentLanguage === 'en') {
+            applyNodeValue('goliveasia-warning', goliveasiaWarning, 'innerHTML', '<strong>Security warning:</strong> Saving passwords in the settings file may expose your credentials if the file is leaked.');
+        } else {
+            restoreNodeValue('goliveasia-warning', goliveasiaWarning, 'innerHTML');
+        }
+    }
 }
 
 function renderRuntimeTabTranslations() {
-    const runtimeRows = document.querySelectorAll('#runtime-tab-pane > .row');
+    // Exclude the dynamically-added instances panel so the positional labels
+    // below still map to the status / url / system-time rows.
+    const runtimeRows = document.querySelectorAll('#runtime-tab-pane > .row:not(#instances_panel)');
     if (runtimeRows.length >= 3) {
         if (currentLanguage === 'en') {
             applyNodeValue('runtime-label-0', runtimeRows[0].querySelector('label.col-sm-2'), 'textContent', 'Runtime status');
@@ -725,10 +771,31 @@ function renderRuntimeTabTranslations() {
     <li>Second-based keywords are useful for periodic control within every minute</li>
   </ul>
 </div>`);
+
+    // Instances dashboard (Phase 3) static labels.
+    applyOrRestore('#instances_panel > label', 'textContent', 'Running instances');
+    applyOrRestore('#pause_all_btn', 'textContent', 'Pause all');
+    applyOrRestore('#instances_panel .text-muted.small', 'textContent', 'Refreshes every 2s; offline = no heartbeat for 30s; busy = main loop stuck for 30s+ (queue, Cloudflare or connection issue)');
+    applyOrRestore('#instances_panel thead th:nth-child(1)', 'textContent', 'Instance');
+    applyOrRestore('#instances_panel thead th:nth-child(2)', 'textContent', 'Liveness');
+    applyOrRestore('#instances_panel thead th:nth-child(3)', 'textContent', 'State');
+    applyOrRestore('#instances_panel thead th:nth-child(4)', 'textContent', 'Current URL');
+}
+
+function renderProfileBarTranslations() {
+    // Top-of-page profile bar + the "add profile" modal (outside the tabs).
+    applyOrRestore('#profile_bar > span.text-muted', 'textContent', 'Profiles:');
+    applyOrRestore('#profile_add_btn', 'textContent', '+ Add');
+    applyOrRestore('#profile_add_btn', 'title', 'Add an instance profile (choose a platform)');
+    applyOrRestore('#profile_modal .modal-title', 'textContent', 'Add instance profile');
+    applyOrRestore('#profile_modal .modal-body > p.text-muted', 'textContent', 'Choosing a platform creates a new profile from the current settings (homepage auto-filled). Each profile can launch as its own instance.');
+    applyOrRestore('#profile_custom_name', 'placeholder', 'Custom name (letters, digits, underscore, hyphen)');
+    applyOrRestore('#profile_modal .input-group button', 'textContent', 'Create blank');
 }
 
 function renderStaticTranslations() {
     renderPageChrome();
+    renderProfileBarTranslations();
     renderReadmePane();
     renderBasicTabTranslations();
     renderAdvancedTabTranslations();
@@ -745,6 +812,8 @@ function applyLanguage(language) {
         language_selector.value = currentLanguage;
     }
     renderStaticTranslations();
+    // Warning badges are dynamic; re-render them in the new language.
+    if (typeof update_multi_open_warnings === 'function') update_multi_open_warnings(last_profile_details);
     updateThemeStatus(document.documentElement.getAttribute('data-bs-theme') || 'light');
 
     if (currentHelpField) {
@@ -765,6 +834,9 @@ function uiText(key, extra = '') {
         'saved': { 'zh-TW': '已存檔', en: 'Saved' },
         'missing_ticket_number': { 'zh-TW': '提示: 請指定張數', en: 'Please select the number of tickets.' },
         'invalid_tixcraft_soft_block_delay': { 'zh-TW': '提示: 暫時鎖定等待秒數請填 1 到 600 的整數，或留空使用預設值。', en: 'Enter an integer from 1 to 600 for the TixCraft soft-block delay, or leave it empty to use the default.' },
+        'invalid_credit_card_prefix': { 'zh-TW': '提示: 信用卡卡號前綴請填 6 到 8 位數字，或留空。', en: 'Enter 6 to 8 digits for the card number prefix, or leave it empty.' },
+        'invalid_reload_range_lower': { 'zh-TW': '提示: 勾選區間刷新時，自動刷新頁面間隔（區間下限）必須大於 0。', en: 'With interval range on, the auto reload interval (the minimum) must be above 0.' },
+        'invalid_reload_range_upper': { 'zh-TW': '提示: 區間刷新的上限秒數必須大於自動刷新頁面間隔（區間下限）。', en: 'The interval range maximum must be greater than the auto reload interval (the minimum).' },
         'status_paused': { 'zh-TW': '已暫停', en: 'Paused' },
         'status_running': { 'zh-TW': '已啟動', en: 'Running' },
         'discord_empty': { 'zh-TW': '請先輸入 Discord Webhook URL。', en: 'Please enter the Discord webhook URL first.' },
@@ -772,12 +844,215 @@ function uiText(key, extra = '') {
         'test_failed': { 'zh-TW': `測試失敗：${extra}`, en: `Test failed: ${extra}` },
         'copy_failed': { 'zh-TW': `無法自動複製問題。請手動複製：\n\n${extra}`, en: `Unable to copy automatically. Please copy this manually:\n\n${extra}` },
         'copied_notice': { 'zh-TW': `問題已複製！請貼上到 ${extra}`, en: `Prompt copied. Paste it into ${extra}` },
+        'dup_run_confirm': { 'zh-TW': '此設定檔已有執行中的實例。同帳號同活動多開可能被平台踢掉登入狀態 (session)。仍要再開一個實例嗎？', en: 'This profile already has a running instance. Opening another with the same account on the same event may get your session kicked by the platform. Open another instance anyway?' },
+        'instance_alive': { 'zh-TW': '存活', en: 'Alive' },
+        'instance_offline': { 'zh-TW': '離線', en: 'Offline' },
+        'instance_busy': { 'zh-TW': `忙碌 ${extra} 秒`, en: `Busy ${extra}s` },
+        'instance_paused': { 'zh-TW': '暫停', en: 'Paused' },
+        'instance_running': { 'zh-TW': '運行中', en: 'Running' },
+        'btn_pause': { 'zh-TW': '暫停', en: 'Pause' },
+        'btn_resume': { 'zh-TW': '繼續', en: 'Resume' },
+        'btn_stop': { 'zh-TW': '停止', en: 'Stop' },
+        'stop_confirm': { 'zh-TW': `停止會關閉實例「${extra}」的瀏覽器並結束行程，無法復原。確定要停止嗎？`, en: `Stopping closes the browser for instance "${extra}" and ends its process. This cannot be undone. Stop it?` },
+        'risk_kktix': { 'zh-TW': 'KKTIX 多開風險：可能打亂排隊順序甚至被導入假排隊', en: 'KKTIX multi-open risk: may disrupt your queue order or trap you in a fake queue' },
+        'risk_tixcraft': { 'zh-TW': '拓元/遠大多開風險：同帳號同活動會被踢 session', en: 'Tixcraft family multi-open risk: same account on the same event gets session-kicked' },
+        'risk_ibon': { 'zh-TW': 'iBon 多開風險：Queue-it 排隊序可能受影響', en: 'iBon multi-open risk: Queue-it ordering may be affected' },
+        'question_target_active': { 'zh-TW': '（目前分頁）', en: '(active tab)' },
     };
 
     return messages[key]?.[currentLanguage] || messages[key]?.['zh-TW'] || '';
 }
 
-maxbot_load_api();
+// ===== Instance profiles (multi-instance) =====
+// Each profile = one full settings json under profiles/<name>.json.
+// "default" maps to settings.json. The active profile is kept in
+// localStorage only (no schema change in settings.json).
+
+const PROFILE_PLATFORMS = [
+    { slug: 'tixcraft',     label: 'Tixcraft 拓元',    homepage: 'https://tixcraft.com' },
+    { slug: 'kktix',        label: 'KKTIX',            homepage: 'https://kktix.com' },
+    { slug: 'ibon',         label: 'iBon',             homepage: 'https://ticket.ibon.com.tw' },
+    { slug: 'famiticket',   label: 'FamiTicket 全網',  homepage: 'https://www.famiticket.com.tw' },
+    { slug: 'kham',         label: 'Kham 寬宏',        homepage: 'https://kham.com.tw' },
+    { slug: 'ticket',       label: '年代售票',          homepage: 'https://ticket.com.tw' },
+    { slug: 'udn',          label: 'UDN 售票網',        homepage: 'https://tickets.udnfunlife.com' },
+    { slug: 'ctbc',         label: '中信兄弟',          homepage: 'https://tix.ctbcsports.com/BROTHERS' },
+    { slug: 'wdragons',     label: '味全龍',            homepage: 'https://tix.wdragons.com' },
+    { slug: 'guardians',    label: '富邦悍將',          homepage: 'https://guardians.fami.life' },
+    { slug: 'ctbc-dea',     label: '中信特攻',          homepage: 'https://tix.ctbcsports.com/DEA' },
+    { slug: 'fubonbraves',  label: '富邦勇士',          homepage: 'https://tix.fubonbraves.com' },
+    { slug: 'ticketplus',   label: 'TicketPlus 遠大',  homepage: 'https://ticketplus.com.tw' },
+    { slug: 'funone',       label: 'FunOne',           homepage: 'https://tickets.funone.io' },
+    { slug: 'fansigo',      label: 'FANSI GO',         homepage: 'https://go.fansi.me' },
+    { slug: 'cityline',     label: 'Cityline',         homepage: 'https://www.cityline.com' },
+    { slug: 'urbtix',       label: 'Urbtix',           homepage: 'https://ticket.urbtix.hk' },
+    { slug: 'hkticketing',  label: 'HKTicketing',      homepage: 'https://hotshow.hkticketing.com/' },
+    { slug: 'goliveasia',   label: 'Go Live Asia',     homepage: 'https://www.golive-asia.com' },
+    { slug: 'ticketmaster', label: 'TicketMaster SG',  homepage: 'https://www.ticketmaster.sg' },
+    { slug: 'ticketmaster-ph', label: 'TicketMaster PH', homepage: 'https://www.ticketmaster.ph' },
+];
+
+const PROFILE_STORAGE_KEY = 'maxbot_current_profile';
+let current_profile = localStorage.getItem(PROFILE_STORAGE_KEY) || 'default';
+
+function profile_query() {
+    return (current_profile && current_profile !== 'default')
+        ? '?profile=' + encodeURIComponent(current_profile) : '';
+}
+
+function refresh_profile_tabs(callback) {
+    $.get('/profiles').done(function(data) {
+        const profiles = (data && data.profiles) ? data.profiles : ['default'];
+        const details = (data && data.details) ? data.details : profiles.map(function(n) { return { name: n, homepage: '' }; });
+        if (!profiles.includes(current_profile)) {
+            current_profile = 'default';
+            localStorage.setItem(PROFILE_STORAGE_KEY, current_profile);
+        }
+        const container = $('#profile_tabs');
+        container.empty();
+        details.forEach(function(d) {
+            const name = d.name;
+            const li = $('<li class="nav-item"></li>');
+            const btn = $('<button type="button" class="nav-link py-1 px-3"></button>').text(name);
+            if (d.homepage) btn.attr('title', d.homepage);
+            if (name === current_profile) btn.addClass('active');
+            btn.on('click', function() { switch_profile(name); });
+            if (name !== 'default') {
+                const close = $('<span class="ms-2" style="cursor:pointer;" title="刪除此設定檔">&times;</span>');
+                close.on('click', function(ev) {
+                    ev.stopPropagation();
+                    delete_profile(name);
+                });
+                btn.append(close);
+            }
+            li.append(btn);
+            container.append(li);
+        });
+        update_multi_open_warnings(details);
+        if (callback) callback(profiles);
+    }).fail(function() {
+        // Profile API unavailable (old backend): hide the bar, keep legacy behavior.
+        $('#profile_bar').addClass('d-none');
+        if (callback) callback(['default']);
+    });
+}
+
+function switch_profile(name) {
+    if (name === current_profile) return;
+    current_profile = name;
+    localStorage.setItem(PROFILE_STORAGE_KEY, name);
+    // Reset question alert so the new tab's pending question shows immediately
+    if (typeof lastDetectedQuestion !== 'undefined') lastDetectedQuestion = '';
+    refresh_profile_tabs();
+    maxbot_load_api();
+}
+
+// Multi-open risk per platform: show a badge when >=2 profiles target the same
+// risk-bearing platform. Matched by homepage substring so renamed/custom
+// profiles still count. Text flows through uiText() for i18n.
+const PROFILE_MULTI_OPEN_RISKS = [
+    { match: 'kktix.c',      key: 'risk_kktix' },
+    { match: 'tixcraft.com', key: 'risk_tixcraft' },
+    { match: 'ticketmaster', key: 'risk_tixcraft' },
+    { match: 'ibon',         key: 'risk_ibon' },
+];
+
+// Cache the last profile details so a language switch can re-render the
+// (dynamic) warning badges, which renderStaticTranslations does not cover.
+let last_profile_details = [];
+
+function update_multi_open_warnings(details) {
+    last_profile_details = details || [];
+    const container = $('#profile_warnings');
+    container.empty();
+    const shown = new Set();
+    PROFILE_MULTI_OPEN_RISKS.forEach(function(risk) {
+        const count = (details || []).filter(function(d) {
+            return (d.homepage || '').indexOf(risk.match) >= 0;
+        }).length;
+        if (count >= 2 && !shown.has(risk.key)) {
+            shown.add(risk.key);
+            const text = uiText(risk.key);
+            $('<span class="badge text-bg-warning"></span>').text(text).attr('title', text).appendTo(container);
+        }
+    });
+}
+
+function show_profile_modal() {
+    const container = $('#profile_platform_buttons');
+    container.empty();
+    PROFILE_PLATFORMS.forEach(function(p) {
+        const btn = $('<button type="button" class="btn btn-outline-primary btn-sm me-2 mb-2"></button>').text(p.label);
+        btn.on('click', function() { create_profile_for_platform(p.slug, p.homepage); });
+        container.append(btn);
+    });
+    $('#profile_modal_error').addClass('d-none');
+    $('#profile_custom_name').val('');
+    $('#profile_modal').modal('show');
+}
+
+function profile_modal_error(msg) {
+    $('#profile_modal_error').removeClass('d-none').text(msg);
+}
+
+function create_profile_for_platform(slug, homepage) {
+    $.get('/profiles').done(function(data) {
+        const existing = (data && data.profiles) ? data.profiles : [];
+        let name = slug;
+        let n = 2;
+        while (existing.includes(name)) { name = slug + '-' + n; n++; }
+        create_profile(name, homepage);
+    });
+}
+
+function create_profile_custom() {
+    const name = ($('#profile_custom_name').val() || '').trim();
+    if (!/^[A-Za-z0-9_-]{1,32}$/.test(name) || name === 'default') {
+        profile_modal_error('名稱限英數、底線、連字號（最長 32 字元），且不可為 default');
+        return;
+    }
+    create_profile(name, '');
+}
+
+function create_profile(name, homepage) {
+    // Clone current form settings as the base config for the new profile.
+    const cfg = settings ? JSON.parse(JSON.stringify(settings)) : null;
+    if (cfg && homepage) cfg.homepage = homepage;
+    $.ajax({
+        url: '/profiles',
+        method: 'POST',
+        data: JSON.stringify({ name: name, config: cfg })
+    }).done(function() {
+        $('#profile_modal').modal('hide');
+        current_profile = name;
+        localStorage.setItem(PROFILE_STORAGE_KEY, name);
+        refresh_profile_tabs();
+        maxbot_load_api();
+    }).fail(function(xhr) {
+        let msg = '建立失敗';
+        try { msg = JSON.parse(xhr.responseText).error || msg; } catch (e) {}
+        profile_modal_error(msg);
+    });
+}
+
+function delete_profile(name) {
+    if (!window.confirm('刪除設定檔「' + name + '」？運行中的實例不會被停止，但設定將無法再熱更新。')) return;
+    $.ajax({
+        url: '/profiles?profile=' + encodeURIComponent(name),
+        method: 'DELETE'
+    }).done(function() {
+        if (current_profile === name) {
+            current_profile = 'default';
+            localStorage.setItem(PROFILE_STORAGE_KEY, current_profile);
+            maxbot_load_api();
+        }
+        refresh_profile_tabs();
+    });
+}
+
+refresh_profile_tabs(function() {
+    maxbot_load_api();
+});
 
 // Keyword conversion functions (aligned with util.py logic)
 function format_keyword_for_display(keyword_string) {
@@ -846,6 +1121,7 @@ const PLATFORM_MAP = [
     { key: 'kham',        domains: ['kham.com.tw'] },
     { key: 'ticket',      domains: ['ticket.com.tw'] },
     { key: 'udn',         domains: ['udnfunlife.com'] },
+    { key: 'cpbl',        domains: ['tix.ctbcsports.com', 'tix.wdragons.com', 'guardians.fami.life', 'tix.fubonbraves.com'] },
     { key: 'ticketplus',  domains: ['ticketplus.com'] },
     { key: 'cityline',    domains: ['cityline.com'] },
     { key: 'hkticketing', domains: ['hkticketing.com', 'galaxymacau.com', 'ticketek.com'] },
@@ -882,22 +1158,55 @@ function updatePlatformFields(url) {
     updateCitylineHintVisibility();
 }
 
+// Soft-block delay is the only field limited to the three TixCraft-proper hosts;
+// the custom delay is ignored on Ticketmaster (see _resolve_soft_block_wait_seconds).
+// The allow-less-tickets row is NOT handled here -- it applies to the whole
+// TixCraft family incl. Ticketmaster and is driven by data-under="tixcraft".
 function updateTixcraftSoftBlockDelayVisibility(url) {
     const row = document.getElementById('tixcraft-soft-block-delay-row');
-    const allowLessTicketsRow = document.getElementById('tixcraft-allow-less-tickets-row');
-    if (!row && !allowLessTicketsRow) return;
+    if (!row) return;
 
     if (isTixcraftSoftBlockScope(url)) {
-        row?.classList.remove('disappear');
-        allowLessTicketsRow?.classList.remove('disappear');
+        row.classList.remove('disappear');
     } else {
-        row?.classList.add('disappear');
-        allowLessTicketsRow?.classList.add('disappear');
+        row.classList.add('disappear');
+    }
+}
+
+// Toggle the notice shown when Tixcraft polling reloads are disabled (issue #396).
+// Uses the same conversion as the save handler (Number()): an empty field saves as 0,
+// and NaN or Infinity save as null, which the bot also treats as reload disabled.
+function updateTixcraftReloadDisabledNotice() {
+    const noticeElement = document.getElementById('tixcraft-reload-disabled-warning');
+    if (!noticeElement) return;
+
+    const url = homepage.value;
+    const interval = Number(auto_reload_page_interval.value);
+
+    // Show notice if: Tixcraft family site AND refresh interval is not a number above 0
+    const shouldShowNotice = isTixcraftFamily(url) && !(Number.isFinite(interval) && interval > 0);
+
+    if (shouldShowNotice) {
+        noticeElement.style.display = 'block';
+        setTimeout(() => {
+            noticeElement.classList.add('show');
+        }, 10);
+    } else {
+        if (noticeElement.classList.contains('show')) {
+            noticeElement.classList.remove('show');
+            setTimeout(() => {
+                // Keep it visible if it was shown again during the fade-out delay
+                if (!noticeElement.classList.contains('show')) {
+                    noticeElement.style.display = 'none';
+                }
+            }, 150);
+        }
     }
 }
 
 // Toggle Tixcraft refresh rate warning visibility
 function updateTixcraftRefreshWarning() {
+    updateTixcraftReloadDisabledNotice();
     const warningElement = document.getElementById('tixcraft-refresh-warning');
     if (!warningElement) return;
 
@@ -920,6 +1229,29 @@ function updateTixcraftRefreshWarning() {
             }, 150);
         }
     }
+}
+
+// Returns which bound of the auto reload interval range is invalid: 'lower', 'upper' or ''.
+// 0 means reload disabled, so a range needs a lower bound above 0.
+function getReloadRangeError() {
+    if (!auto_reload_page_interval_range.checked) return '';
+
+    const lower = Number(auto_reload_page_interval.value);
+    if (!Number.isFinite(lower) || lower <= 0) return 'lower';
+
+    const upperText = auto_reload_page_interval_max.value.trim();
+    const upper = Number(upperText);
+    if (upperText === '' || !Number.isFinite(upper) || upper <= lower) return 'upper';
+
+    return '';
+}
+
+function updateReloadRangeUi() {
+    auto_reload_page_interval_max_group.classList.toggle('d-none', !auto_reload_page_interval_range.checked);
+    // Shown as text because settings.html removes the is-invalid red border on purpose.
+    const error = getReloadRangeError();
+    auto_reload_page_interval_range_error.textContent = error ? uiText(`invalid_reload_range_${error}`) : '';
+    auto_reload_page_interval_range_error.classList.toggle('d-none', !error);
 }
 
 function load_settins_to_form(settings)
@@ -961,6 +1293,9 @@ function load_settins_to_form(settings)
         max_dwell_time.value = settings.kktix.max_dwell_time;
 
         auto_reload_page_interval.value = settings.advanced.auto_reload_page_interval;
+        auto_reload_page_interval_range.checked = settings.advanced.auto_reload_page_interval_range || false;
+        auto_reload_page_interval_max.value = settings.advanced.auto_reload_page_interval_max || '';
+        updateReloadRangeUi();
         tixcraft_soft_block_delay.value = settings.advanced.tixcraft_soft_block_delay || '';
         tixcraft_allow_less_tickets.checked = settings.tixcraft?.allow_less_tickets || false;
         reset_browser_interval.value = settings.advanced.reset_browser_interval;
@@ -1020,6 +1355,7 @@ function load_settins_to_form(settings)
         ibonqware.value = settings.accounts.ibonqware;
         funone_session_cookie.value = settings.accounts.funone_session_cookie || '';
         fansigo_cookie.value = settings.accounts.fansigo_cookie || '';
+        cpbl_cookie.value = settings.accounts.cpbl_cookie || '';
         fansigo_account.value = settings.accounts.fansigo_account || '';
         fansigo_password.value = settings.accounts.fansigo_password || '';
         facebook_account.value = settings.accounts.facebook_account;
@@ -1028,6 +1364,7 @@ function load_settins_to_form(settings)
         kham_account.value = settings.accounts.kham_account;
         ticket_account.value = settings.accounts.ticket_account;
         udn_account.value = settings.accounts.udn_account;
+        cpbl_account.value = settings.accounts.cpbl_account || '';
         ticketplus_account.value = settings.accounts.ticketplus_account;
         cityline_account.value = settings.accounts.cityline_account;
         urbtix_account.value = settings.accounts.urbtix_account;
@@ -1040,6 +1377,7 @@ function load_settins_to_form(settings)
         kham_password.value = settings.accounts.kham_password;
         ticket_password.value = settings.accounts.ticket_password;
         udn_password.value = settings.accounts.udn_password;
+        cpbl_password.value = settings.accounts.cpbl_password || '';
         ticketplus_password.value = settings.accounts.ticketplus_password;
         discount_code.value = settings.advanced.discount_code || '';
         urbtix_password.value = settings.accounts.urbtix_password;
@@ -1082,7 +1420,7 @@ function load_settins_to_form(settings)
 
 function maxbot_load_api()
 {
-    let api_url = "/load";
+    let api_url = "/load" + profile_query();
     $.get( api_url, function() {
         //alert( "success" );
     })
@@ -1102,6 +1440,10 @@ function maxbot_load_api()
 
 function maxbot_reset_api()
 {
+    if (current_profile !== 'default') {
+        message('重設僅支援 default 設定檔；其他設定檔請直接刪除後重建。');
+        return;
+    }
     let api_url = "/reset";
     $.get( api_url, function() {
         //alert( "success" );
@@ -1141,16 +1483,47 @@ function message_old(msg)
         }, 3000);
 }
 
+function next_instance_id(base, rows)
+{
+    // Lowest free numbered id for a duplicate launch: base-2, base-3, ...
+    const existing = new Set((rows || []).map(function(it){ return it.id; }));
+    let n = 2;
+    while (existing.has(base + '-' + n)) n++;
+    return base + '-' + n;
+}
+
 function maxbot_launch()
+{
+    // Warn when this profile already has a live instance (same-account session
+    // kick risk). If confirmed, launch a second instance under a numbered id.
+    $.get('/instances').done(function(data) {
+        const rows = (data && data.instances) ? data.instances : [];
+        const alive = rows.some(function(it){ return it.id === current_profile && it.alive; });
+        if (alive) {
+            if (!window.confirm(uiText('dup_run_confirm'))) return;
+            do_launch(next_instance_id(current_profile, rows));
+        } else {
+            do_launch('');
+        }
+    }).fail(function() {
+        // /instances unavailable (older backend): fall back to a plain launch.
+        do_launch('');
+    });
+}
+
+function do_launch(instance_override)
 {
     run_message(uiText('launching'));
     if (!save_changes_to_dict(true)) return;
-    maxbot_save_api(maxbot_run_api);
+    maxbot_save_api(function(){ maxbot_run_api(instance_override); });
 }
 
-function maxbot_run_api()
+function maxbot_run_api(instance_override)
 {
-    let api_url = "/run";
+    let api_url = "/run" + profile_query();
+    if (instance_override) {
+        api_url += (profile_query() ? '&' : '?') + 'instance=' + encodeURIComponent(instance_override);
+    }
     $.get( api_url, function() {
         //alert( "success" );
     })
@@ -1210,6 +1583,22 @@ function save_changes_to_dict(silent_flag)
             }
         }
 
+        // Read by ibon and TicketPlus; each platform cuts it to the length it needs.
+        credit_card_prefix.classList.remove('is-invalid');
+        const credit_card_prefix_value = credit_card_prefix.value.trim();
+        if (credit_card_prefix_value && !/^\d{6,8}$/.test(credit_card_prefix_value)) {
+            credit_card_prefix.classList.add('is-invalid');
+            message(uiText('invalid_credit_card_prefix'));
+            return false;
+        }
+
+        updateReloadRangeUi();
+        const reload_range_error = getReloadRangeError();
+        if (reload_range_error) {
+            message(uiText(`invalid_reload_range_${reload_range_error}`));
+            return false;
+        }
+
         if(settings) {
 
             // preference
@@ -1242,6 +1631,8 @@ function save_changes_to_dict(silent_flag)
             if (!settings.tixcraft) settings.tixcraft = {};
 
             settings.advanced.auto_reload_page_interval = Number(auto_reload_page_interval.value);
+            settings.advanced.auto_reload_page_interval_range = auto_reload_page_interval_range.checked;
+            settings.advanced.auto_reload_page_interval_max = Number(auto_reload_page_interval_max.value) || 0;
             settings.advanced.tixcraft_soft_block_delay = tixcraft_soft_block_delay_value;
             settings.tixcraft.allow_less_tickets = tixcraft_allow_less_tickets.checked;
             settings.advanced.reset_browser_interval = parseInt(reset_browser_interval.value);
@@ -1287,13 +1678,14 @@ function save_changes_to_dict(silent_flag)
             if (!settings.contact) settings.contact = {};
             settings.contact.real_name = real_name.value;
             settings.contact.phone = phone.value;
-            settings.contact.credit_card_prefix = credit_card_prefix.value;
+            settings.contact.credit_card_prefix = credit_card_prefix_value;
 
             // auto fill (accounts section)
             settings.accounts.tixcraft_sid = tixcraft_sid.value;
             settings.accounts.ibonqware = ibonqware.value;
             settings.accounts.funone_session_cookie = funone_session_cookie.value;
             settings.accounts.fansigo_cookie = fansigo_cookie.value;
+            settings.accounts.cpbl_cookie = cpbl_cookie.value;
             settings.accounts.fansigo_account = fansigo_account.value;
             settings.accounts.fansigo_password = fansigo_password.value;
             settings.accounts.facebook_account = facebook_account.value;
@@ -1302,6 +1694,7 @@ function save_changes_to_dict(silent_flag)
             settings.accounts.kham_account = kham_account.value;
             settings.accounts.ticket_account = ticket_account.value;
             settings.accounts.udn_account = udn_account.value;
+            settings.accounts.cpbl_account = cpbl_account.value;
             settings.accounts.ticketplus_account = ticketplus_account.value;
             settings.accounts.cityline_account = cityline_account.value;
             settings.accounts.urbtix_account = urbtix_account.value;
@@ -1314,6 +1707,7 @@ function save_changes_to_dict(silent_flag)
             settings.accounts.kham_password = kham_password.value;
             settings.accounts.ticket_password = ticket_password.value;
             settings.accounts.udn_password = udn_password.value;
+            settings.accounts.cpbl_password = cpbl_password.value;
             settings.accounts.ticketplus_password = ticketplus_password.value;
             settings.advanced.discount_code = discount_code.value;
             settings.accounts.urbtix_password = urbtix_password.value;
@@ -1338,7 +1732,7 @@ function save_changes_to_dict(silent_flag)
 
 function maxbot_save_api(callback)
 {
-    let api_url = "/save";
+    let api_url = "/save" + profile_query();
     if(settings) {
         $.post( api_url, JSON.stringify(settings), function() {
             //alert( "success" );
@@ -1361,7 +1755,7 @@ function maxbot_save_api(callback)
 
 function maxbot_pause_api()
 {
-    let api_url = "/pause";
+    let api_url = "/pause" + profile_query();
     if(settings) {
         $.get( api_url, function() {
             //alert( "success" );
@@ -1380,7 +1774,7 @@ function maxbot_pause_api()
 
 function maxbot_resume_api()
 {
-    let api_url = "/resume";
+    let api_url = "/resume" + profile_query();
     if(settings) {
         $.get( api_url, function() {
             //alert( "success" );
@@ -1430,6 +1824,7 @@ function check_unsaved_fields()
             "ibonqware",
             "funone_session_cookie",
             "fansigo_cookie",
+            "cpbl_cookie",
             "fansigo_account",
             "fansigo_password",
             "facebook_account",
@@ -1442,6 +1837,7 @@ function check_unsaved_fields()
             "kham_account",
             "ticket_account",
             "udn_account",
+            "cpbl_account",
             "ticketplus_account",
             "facebook_password",
             "kktix_password",
@@ -1452,6 +1848,7 @@ function check_unsaved_fields()
             "kham_password",
             "ticket_password",
             "udn_password",
+            "cpbl_password",
             "ticketplus_password"
         ];
         field_list_accounts.forEach(f => {
@@ -1482,6 +1879,7 @@ function check_unsaved_fields()
             "user_guess_string",
             "remote_url",
             "auto_reload_page_interval",
+            "auto_reload_page_interval_max",
             "tixcraft_soft_block_delay",
             "reset_browser_interval",
             "proxy_server_port",
@@ -1538,7 +1936,8 @@ function check_unsaved_fields()
 
 function maxbot_status_api()
 {
-    let api_url = "/status";
+    // Status / pause / resume all follow the currently selected profile tab
+    let api_url = "/status" + profile_query();
     $.get( api_url, function() {
         //alert( "success" );
     })
@@ -1596,6 +1995,90 @@ var status_interval= setInterval(() => {
     maxbot_status_api();
     update_system_time();
 }, 500);
+
+// ===== Instance dashboard (Phase 3 multi-instance overview) =====
+// Polls /instances and renders one row per instance (every profile plus any
+// CLI --instance run). Per-row pause/resume and "pause all" reuse the
+// existing /pause /resume endpoints with ?profile=<id>.
+function instance_query(id) {
+    return (id && id !== 'default') ? '?profile=' + encodeURIComponent(id) : '';
+}
+
+function render_instances(rows) {
+    const tbody = $('#instances_tbody');
+    tbody.empty();
+    rows.forEach(function(it) {
+        const tr = $('<tr></tr>');
+        tr.append($('<td></td>').text(it.id));
+        // busy_sec > 0: process alive but its main loop has not ticked (queue, Cloudflare, stalled CDP).
+        let live_badge;
+        if (!it.alive) {
+            live_badge = $('<span class="badge text-bg-secondary"></span>').text(uiText('instance_offline'));
+        } else if (it.busy_sec > 0) {
+            live_badge = $('<span class="badge text-bg-warning"></span>').text(uiText('instance_busy', it.busy_sec));
+        } else {
+            live_badge = $('<span class="badge text-bg-success"></span>').text(uiText('instance_alive'));
+        }
+        tr.append($('<td></td>').append(live_badge));
+        const state_badge = it.paused
+            ? $('<span class="badge text-bg-danger"></span>').text(uiText('instance_paused'))
+            : $('<span class="badge text-bg-success"></span>').text(uiText('instance_running'));
+        tr.append($('<td></td>').append(state_badge));
+        const url = it.last_url || '';
+        tr.append($('<td class="text-truncate" style="max-width:240px;"></td>').text(url).attr('title', url));
+        const action_td = $('<td class="text-end"></td>');
+        const action_btn = it.paused
+            ? $('<button type="button" class="btn btn-sm btn-outline-success"></button>').text(uiText('btn_resume')).on('click', function(){ instance_resume(it.id); })
+            : $('<button type="button" class="btn btn-sm btn-outline-danger"></button>').text(uiText('btn_pause')).on('click', function(){ instance_pause(it.id); });
+        action_td.append(action_btn);
+        // Stop is only meaningful for a live process; offline rows have nothing to stop.
+        if (it.alive) {
+            const stop_btn = $('<button type="button" class="btn btn-sm btn-outline-secondary ms-1"></button>').text(uiText('btn_stop')).on('click', function(){ instance_stop(it.id); });
+            action_td.append(stop_btn);
+        }
+        tr.append(action_td);
+        tbody.append(tr);
+    });
+}
+
+function instances_dashboard_api() {
+    $.get('/instances').done(function(data) {
+        const rows = (data && data.instances) ? data.instances : [];
+        render_instances(rows);
+        refresh_question_instance_options(rows);
+    }).fail(function() {
+        // Older backend without /instances: hide the panel, keep single-instance UI.
+        $('#instances_panel').addClass('d-none');
+    });
+}
+
+function instance_pause(id) {
+    $.get('/pause' + instance_query(id)).always(instances_dashboard_api);
+}
+
+function instance_resume(id) {
+    $.get('/resume' + instance_query(id)).always(instances_dashboard_api);
+}
+
+function instance_stop(id) {
+    // Irreversible (closes the browser, ends the process) -> require confirmation.
+    if (!window.confirm(uiText('stop_confirm', id))) return;
+    $.get('/stop' + instance_query(id)).always(instances_dashboard_api);
+}
+
+function pause_all_instances() {
+    // Mirror the planned semantics: build a pause flag for every alive,
+    // non-paused instance individually (no global pause file).
+    $.get('/instances').done(function(data) {
+        const rows = (data && data.instances) ? data.instances : [];
+        rows.filter(function(it){ return it.alive && !it.paused; })
+            .forEach(function(it){ $.get('/pause' + instance_query(it.id)); });
+        setTimeout(instances_dashboard_api, 300);
+    });
+}
+
+var instances_interval = setInterval(instances_dashboard_api, 2000);
+instances_dashboard_api();
 
 maxbot_version_api();
 
@@ -1662,6 +2145,26 @@ document.querySelector('#btn_test_discord_webhook').addEventListener('click', fu
             btn.className = 'btn btn-outline-secondary';
         }, 3000);
     });
+});
+
+// Bot token stays masked by default; the eye button only reveals it on screen.
+function updateTelegramTokenToggle() {
+    const btn = document.querySelector('#btn_toggle_telegram_token');
+    if (!btn) return;
+    const shown = telegram_bot_token.type === 'text';
+    btn.querySelector('.bi-eye').classList.toggle('d-none', shown);
+    btn.querySelector('.bi-eye-slash').classList.toggle('d-none', !shown);
+    btn.setAttribute('aria-pressed', shown ? 'true' : 'false');
+    const label = currentLanguage === 'en'
+        ? (shown ? 'Hide token' : 'Show token')
+        : (shown ? '隱藏 Token' : '顯示 Token');
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+}
+
+document.querySelector('#btn_toggle_telegram_token').addEventListener('click', function() {
+    telegram_bot_token.type = telegram_bot_token.type === 'password' ? 'text' : 'password';
+    updateTelegramTokenToggle();
 });
 
 document.querySelector('#btn_test_telegram').addEventListener('click', function() {
@@ -1740,6 +2243,8 @@ function initTheme() {
 
 function applyTheme(theme) {
     document.documentElement.setAttribute('data-bs-theme', theme);
+    document.querySelector('meta[name="color-scheme"]')
+        ?.setAttribute('content', theme);
     localStorage.setItem('theme', theme);
 }
 
@@ -1780,13 +2285,50 @@ language_selector?.addEventListener('change', function() {
 
 let questionCheckInterval = null;
 let lastDetectedQuestion = '';
+// '' = follow the active profile tab; otherwise monitor this specific instance.
+let question_target_instance = '';
+
+function on_question_instance_change() {
+    const sel = document.getElementById('question-instance-select');
+    question_target_instance = sel ? sel.value : '';
+    lastDetectedQuestion = '';  // force re-render for the newly chosen target
+    checkDetectedQuestion();
+}
+
+// Populate the answer-panel instance picker from the /instances poll, keeping
+// the current selection stable across refreshes.
+function refresh_question_instance_options(rows) {
+    const sel = document.getElementById('question-instance-select');
+    if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML = '';
+    const opt_default = document.createElement('option');
+    opt_default.value = '';
+    opt_default.textContent = uiText('question_target_active');
+    sel.appendChild(opt_default);
+    (rows || []).forEach(function(it) {
+        const opt = document.createElement('option');
+        opt.value = it.id;
+        opt.textContent = it.id + (it.alive ? '' : ' (' + uiText('instance_offline') + ')');
+        sel.appendChild(opt);
+    });
+    const ids = (rows || []).map(function(it){ return it.id; });
+    if (prev && ids.indexOf(prev) >= 0) {
+        sel.value = prev;
+    } else if (prev) {
+        // Selected instance vanished -> fall back to the active tab.
+        sel.value = '';
+        question_target_instance = '';
+    }
+}
 
 /**
  * Check if MAXBOT_QUESTION.txt exists and display the question
  */
 async function checkDetectedQuestion() {
     try {
-        const response = await fetch('/question');
+        const target_query = question_target_instance ? instance_query(question_target_instance) : profile_query();
+        const response = await fetch('/question' + target_query);
         const data = await response.json();
 
         const alertElement = document.getElementById('detected-question-alert');
@@ -1870,6 +2412,9 @@ if (homepage) {
 if (auto_reload_page_interval) {
     auto_reload_page_interval.addEventListener('input', updateTixcraftRefreshWarning);
     auto_reload_page_interval.addEventListener('change', updateTixcraftRefreshWarning);
+    auto_reload_page_interval.addEventListener('input', updateReloadRangeUi);
+    auto_reload_page_interval_range.addEventListener('change', updateReloadRangeUi);
+    auto_reload_page_interval_max.addEventListener('input', updateReloadRangeUi);
 }
 
 // Also check when verification tab is clicked

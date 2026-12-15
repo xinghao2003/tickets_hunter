@@ -206,8 +206,9 @@ const HELP_CONTENT = {
         <thead><tr><th>平台</th><th>用途</th></tr></thead>
         <tbody>
           <tr><td>KKTIX</td><td>會員序號（member_code）、粉絲驗證問題答案</td></tr>
-          <tr><td>TicketPlus（遠大）</td><td>優惠序號（exclusive_code）</td></tr>
+          <tr><td>TicketPlus（遠大）</td><td>優惠序號（exclusive_code）。信用卡卡友驗證讀的是「信用卡卡號前綴(數字)」欄位，不要把卡號填在這裡</td></tr>
           <tr><td>TixCraft／Ticketmaster</td><td>驗證題的會員編號／序號類提示備援答案（例如 Weverse 預購 MY MEMBERSHIP）</td></tr>
+          <tr><td>寬宏</td><td>按「立即訂購」後的優先購彈窗，欄位寫會員碼、序號、代碼等時填入；寫信用卡卡號時改讀「信用卡卡號前綴(數字)」。帳號＋密碼兩欄式需手動輸入</td></tr>
         </tbody>
       </table>
       <p class="text-muted small mb-0">留空則不自動填入。TixCraft／Ticketmaster 僅在驗證題明確要求會員、序號或編號時才會自動送出此欄位作為備援，避免被無關題目浪費嘗試次數。</p>`,
@@ -310,6 +311,22 @@ const HELP_CONTENT = {
     link: null
   },
 
+  cpbl_cookie: {
+    title: '中職售票 Cookie',
+    short: '填入已登入的中職售票網 Cookie 整串（適用中信兄弟、味全龍、富邦悍將，以及中信特攻、富邦勇士）',
+    detail: `
+      <p>填入後程式以 Cookie 登入，優先於帳號密碼；Cookie 失效時才改用帳號密碼。</p>
+      <p><strong>取得步驟（Chrome）：</strong></p>
+      <ol>
+        <li>在瀏覽器登入要搶票的球團售票網</li>
+        <li>按 <code>F12</code> 開啟開發人員工具，切到「Network」後重新整理頁面</li>
+        <li>點第一筆請求（例如 <code>UTK0101_</code>），在「Request Headers」找到 <code>Cookie</code></li>
+        <li>複製整串值（<code>name=value; name2=value2</code>）貼入此處</li>
+      </ol>
+      <p class="text-muted small mb-0">程式只注入目前站台的 Cookie（中信 <code>CTBC_</code>、味全 <code>WDRAGONS|</code>、富邦悍將 <code>FBGUARDIANS|</code>、富邦勇士 <code>FUBONBRAVES|</code> 開頭），不會跨站使用。</p>`,
+    link: null
+  },
+
   idle_keyword: {
     title: '系統時間 - 暫停關鍵字',
     short: '指定時刻自動暫停搶票（格式 HH:MM:SS，分號分隔多個）',
@@ -369,6 +386,7 @@ const HELP_CONTENT = {
           <tr><td><code>5</code>（建議）</td><td>每 5 秒重新整理，平衡速度與負載</td></tr>
         </tbody>
       </table>
+      <p><strong>區間刷新：</strong>勾選後，此欄位是秒數下限，後方輸入框是上限，每次等待都在區間內重新隨機取值。例如下限 <code>8</code>、上限 <code>12</code>，每次等待 8 到 12 秒。下限必須大於 0，上限必須大於下限，否則無法儲存。平均間隔是（下限 + 上限）÷ 2，上限越大，平均刷新越慢。</p>
       <p class="text-warning-emphasis small mb-0"><strong>注意：</strong>TixCraft 等平台偵測到過於頻繁的刷新可能觸發限制，建議不要低於 3 秒。</p>`,
     link: null
   },
@@ -395,7 +413,7 @@ const HELP_CONTENT = {
     title: '不足張數仍購買',
     short: '拓元家族票數不足時，允許購買小於設定張數的最大可用張數',
     detail: `
-      <p>此開關只影響拓元、添翼、Indievox。預設關閉，避免買到少於您原本設定的張數。</p>
+      <p>此開關影響拓元、添翼、Indievox 與 Ticketmaster（同一套售票系統）。預設關閉，避免買到少於您原本設定的張數。</p>
       <table class="table table-sm table-bordered">
         <thead><tr><th>狀態</th><th>行為</th></tr></thead>
         <tbody>
@@ -428,6 +446,10 @@ const HELP_CONTENT = {
       {
         q: '為何不建議長期開啟？',
         a: '無圖形界面模式下，若遇到需要人工介入的情況（如圖形驗證碼、異常頁面），您無法即時發現和處理。建議先以正常模式確認運作正常後再考慮開啟。'
+      },
+      {
+        q: '開啟後有哪些風險？',
+        a: '網站比較容易辨識出這是自動化瀏覽器，例如螢幕尺寸固定為 800×600。搶票成功時，只有拓元家族、KKTIX、ibon、寬宏家族會另外用系統瀏覽器開啟訂單頁；其他平台成功後看不到頁面，只能靠音效與通知。系統瀏覽器沒有搶票瀏覽器的登入狀態，開啟的訂單頁可能需要重新登入。'
       }
     ],
     link: null
@@ -1099,8 +1121,9 @@ const HELP_CONTENT_EN_META = {
         <thead><tr><th>Platform</th><th>Usage</th></tr></thead>
         <tbody>
           <tr><td>KKTIX</td><td>Member code and fan-verification answers</td></tr>
-          <tr><td>TicketPlus</td><td>Exclusive discount code</td></tr>
+          <tr><td>TicketPlus</td><td>Exclusive discount code. Cardholder verification reads the "Card number prefix (digits)" field instead, so do not enter card digits here</td></tr>
           <tr><td>TixCraft / Ticketmaster</td><td>Fallback answer when a verification prompt explicitly asks for a membership number or serial number</td></tr>
+          <tr><td>KHAM</td><td>Presale box shown after the order button when it asks for a member code, serial, or code; a box asking for card digits reads the "Card number prefix (digits)" field instead. Boxes asking for an account and a password need manual input</td></tr>
         </tbody>
       </table>
       <p class="text-muted small mb-0">If left empty, nothing is filled automatically. On TixCraft and Ticketmaster, this value is only submitted as a fallback when the prompt clearly asks for a membership number or serial to avoid wasting attempts on unrelated questions.</p>`,
@@ -1189,6 +1212,20 @@ const HELP_CONTENT_EN_META = {
       </ol>
       <p class="text-muted small mb-0">If both account credentials and a cookie are filled in, the bot uses the cookie first.</p>`,
   },
+  cpbl_cookie: {
+    title: 'CPBL ticketing cookie',
+    short: 'Paste the whole cookie string of a logged-in CPBL ticketing site (CTBC Brothers, Wei Chuan Dragons, Fubon Guardians).',
+    detailHtml: `
+      <p>With this cookie, the bot logs in through the cookie before trying the account and password.</p>
+      <p><strong>How to get it in Chrome:</strong></p>
+      <ol>
+        <li>Log in to the team's ticketing site in your browser.</li>
+        <li>Press <code>F12</code>, open "Network", then reload the page.</li>
+        <li>Click the first request (for example <code>UTK0101_</code>) and find <code>Cookie</code> under "Request Headers".</li>
+        <li>Copy the whole value (<code>name=value; name2=value2</code>) and paste it here.</li>
+      </ol>
+      <p class="text-muted small mb-0">Only the current site's cookies are set (names starting with <code>CTBC_</code>, <code>WDRAGONS|</code>, <code>FBGUARDIANS|</code> or <code>FUBONBRAVES|</code>); they are never sent to another site.</p>`,
+  },
   idle_keyword: {
     title: 'System time pause keywords',
     short: 'Pause ticketing automatically at specific times. Format: HH:MM:SS, separated by semicolons.',
@@ -1238,6 +1275,7 @@ const HELP_CONTENT_EN_META = {
           <tr><td><code>5</code> (recommended)</td><td>Reload every 5 seconds for a balance between speed and load</td></tr>
         </tbody>
       </table>
+      <p><strong>Interval range:</strong> When checked, this field is the minimum and the box next to it is the maximum. Each wait draws a new random value from that range. For example, a minimum of <code>8</code> and a maximum of <code>12</code> waits 8 to 12 seconds each time. The minimum must be above 0 and the maximum must be greater than the minimum, or the settings cannot be saved. The average interval is (minimum + maximum) / 2, so a higher maximum means slower reloads on average.</p>
       <p class="text-warning-emphasis small mb-0"><strong>Note:</strong> Platforms such as TixCraft may throttle or restrict overly frequent reloads. Using less than 3 seconds is not recommended.</p>`,
   },
   tixcraft_soft_block_delay: {
@@ -1260,7 +1298,7 @@ const HELP_CONTENT_EN_META = {
     title: 'Buy fewer TixCraft tickets if needed',
     short: 'Allow the TixCraft family to buy the largest available count below your configured ticket count.',
     detailHtml: `
-      <p>This switch applies only to TixCraft, TeamEar, and Indievox. It is off by default to avoid buying fewer tickets than requested.</p>
+      <p>This switch applies to TixCraft, TeamEar, Indievox, and Ticketmaster (the same ticketing backend). It is off by default to avoid buying fewer tickets than requested.</p>
       <table class="table table-sm table-bordered">
         <thead><tr><th>Status</th><th>Behavior</th></tr></thead>
         <tbody>
@@ -1291,6 +1329,10 @@ const HELP_CONTENT_EN_META = {
       {
         q: 'Why is long-term use not recommended?',
         a: 'In headless mode, you cannot immediately notice or handle situations that need manual intervention, such as visual captchas or unexpected pages. It is better to confirm the workflow in normal mode first.'
+      },
+      {
+        q: 'What are the risks?',
+        a: 'Sites can identify an automated browser more easily, for example because the screen size is fixed at 800x600. After a successful purchase, only the tixcraft family, KKTIX, ibon and the KHAM family open the order page in your system browser; on other platforms you will not see the page and must rely on sounds and notifications. The system browser does not share the bot browser login, so the order page may ask you to sign in again.'
       }
     ],
   },

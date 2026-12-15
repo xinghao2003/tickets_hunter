@@ -55,6 +55,7 @@ from platforms.hkticketing import *
 from platforms.goliveasia import *
 
 CONST_CITYLINE_SIGN_IN_URL = "https://www.cityline.com/Login.html?targetUrl=https%3A%2F%2Fwww.cityline.com%2FEvents.html"
+CONST_CITYLINE_HK_SIGN_IN_URL = "https://www.cityline.com.hk/Login.html?targetUrl=%s"
 CONST_FAMI_SIGN_IN_URL = "https://www.famiticket.com.tw/Home/User/SignIn"
 CONST_HKTICKETING_SIGN_IN_URL = "https://premier.hkticketing.com/Secure/ShowLogin.aspx"
 CONST_HKTICKETING_TYPE02_SIGN_IN_URL = "https://hkt.hkticketing.com/hant/#/login"
@@ -89,8 +90,10 @@ async def nodriver_goto_homepage(driver, config_dict):
         except Exception as e:
             print(f"[ERROR] Failed to navigate to kktix homepage: {e}")
 
-        if len(config_dict["accounts"]["kktix_account"])>0:
-            if not 'https://kktix.com/users/sign_in?' in homepage:
+        # Shared with nodriver_kktix_signin and the guest redirect so all three
+        # agree on what counts as "configured" (issue #374).
+        if is_kktix_account_configured(config_dict):
+            if not is_kktix_login_page(homepage):
                 homepage = CONST_KKTIX_SIGN_IN_URL % (homepage)
 
     if 'famiticket.com' in homepage:
@@ -115,7 +118,14 @@ async def nodriver_goto_homepage(driver, config_dict):
 
     if 'cityline.com' in homepage:
         if len(config_dict["accounts"]["cityline_account"])>0:
-            homepage = CONST_CITYLINE_SIGN_IN_URL
+            if 'cityline.com.hk' in homepage:
+                # HK events (shows.cityline.com.hk) live on the .com.hk realm and their
+                # venue (venue.cityline.com.hk) only honours a .com.hk session. Logging in
+                # on the global .com site would force a second login at the venue, so sign
+                # in directly on .com.hk and return to the original event page.
+                homepage = CONST_CITYLINE_HK_SIGN_IN_URL % urllib.parse.quote(config_dict["homepage"], safe='')
+            else:
+                homepage = CONST_CITYLINE_SIGN_IN_URL
 
     if 'hkticketing.com' in homepage:
         if len(config_dict["accounts"]["hkticketing_account"])>0:
@@ -153,6 +163,10 @@ async def nodriver_goto_homepage(driver, config_dict):
         if 'ticketmaster.sg' in homepage:
             cookie_domain = "ticketmaster.sg"
             cookie_name = "TIXPUISID"
+        elif 'ticketmaster.ph' in homepage:
+            # Same TixCraft engine and session cookie as SG (Issue #337)
+            cookie_domain = "ticketmaster.ph"
+            cookie_name = "TIXPUISID"
         elif 'ticketmaster.com' in homepage:
             cookie_domain = ".ticketmaster.com"
             cookie_name = "TIXUISID"
@@ -188,6 +202,11 @@ async def nodriver_goto_homepage(driver, config_dict):
                         await tab.send(cdp.network.delete_cookies(
                             name=cookie_name,
                             domain=".ticketmaster.sg"
+                        ))
+                    if 'ticketmaster.ph' in homepage:
+                        await tab.send(cdp.network.delete_cookies(
+                            name=cookie_name,
+                            domain=".ticketmaster.ph"
                         ))
                     debug.log(f"[TIXCRAFT] Deleted existing SID and {cookie_name} cookies for domain: {cookie_domain}")
                 except Exception as del_e:
@@ -346,8 +365,9 @@ async def nodrver_block_urls(tab, config_dict):
     - Block: Analytics/tracking requests initiated by others.min.js
 
     Strategy for TicketPlus:
-    - Allow: analytics beacons (Clarity, GA, GTM) so the server sees normal user behavior
-    - Blocking these signals causes server-side detection (empty DOM / honeypot data)
+    - Allow: Clarity beacons only, so the server sees normal user behavior
+    - Blocking *.clarity.ms/* causes server-side detection (honeypot fake sessionId);
+      verified 2026-04-01 (commit 1c7d1547). GA/GTM stay blocked and do NOT trigger it.
     """
     # Determine target platform from homepage URL
     homepage = config_dict.get("homepage", "")
@@ -355,10 +375,29 @@ async def nodrver_block_urls(tab, config_dict):
 
     NETWORK_BLOCKED_URLS = [
         # General tracking and analytics
-        # Note: TicketPlus-specific trackers (clarity.ms, google-analytics, googletagmanager)
-        # are excluded below to avoid server-side bot detection via missing beacons
+        # Note: for TicketPlus, only clarity.ms (+ hotjar) is excluded below to avoid
+        # server-side bot detection via missing beacons. GA/GTM remain blocked (not required).
         '*.appier.net/*',
         '*.c.appier.net/*',
+        # Appier-owned QGraph/AIQUA marketing automation (push, in-web campaigns, behavior tracking)
+        # quantumgraph.com / qgr.ph = QGraph (acquired by Appier 2018, renamed AIQUA); aiqua.io = AIQUA web SDK
+        '*api.quantumgraph.com/*',
+        '*cdn.qgr.ph/*',
+        '*.aiqua.io/*',
+        # ibon self-hosted DMP SDK. Uploads mem_id + sha256(email) + UA via
+        # sendBeacon/fetch/XHR once loaded. The 2026-07-29 audit blocked the UAT
+        # host preemptively while the SDK was dead (hardcoded UAT URL, 403).
+        # Audit 2026-08-23: the inline loader now points at the production host
+        # and the SDK really runs, so the UAT-only rule matched nothing. The UAT
+        # pattern stays because the collector is still order-uat.../dmp.
+        # Block the SDK PATH ONLY -- tour.ibon.com.tw also serves activity images
+        # and the /event/{id} purchase flow handled in platforms/ibon.py, so a
+        # domain-wide pattern would break ticket buying.
+        # A/B verified 2026-08-23: window.IbonDMP falls back to the inline stub,
+        # calls queue instead of throwing, no /dmp/api/v1.0/events request is
+        # sent, and images / Guard API / Queue-it are unaffected.
+        '*tour.ibon.com.tw/static/assets/javascripts/ibon-dmp.js*',
+        '*tour-uat.ibon.com.tw/*',
         '*.cloudfront.com/*',
         '*.doubleclick.net/*',  # Covers securepubads.g.doubleclick.net
         '*.lndata.com/*',
@@ -403,6 +442,7 @@ async def nodrver_block_urls(tab, config_dict):
         # Ticketmaster ad scripts
         '*ticketmaster.sg/js/adblock*',
         '*ticketmaster.sg/js/ads.js*',
+        '*ticketmaster.ph/js/ads.js*',
         #'*ticketmaster.sg/epsf/asset/eps.js*',
         #'*ticketmaster.sg/epsf/asset/eps-gec.js',
         #'*ticketmaster.sg/epsf/asset/eps-mgr',
@@ -420,12 +460,54 @@ async def nodrver_block_urls(tab, config_dict):
 
         # Cookie consent geolocation
         '*geolocation.onetrust.com/*',
+
+        # Ketch consent manager (TixCraft family, replaced OneTrust)
+        '*ketchcdn.com/*',
+        '*ketchjs.com/*',
+
+        # Ad / behavior trackers on the legacy ASP.NET sites (KHAM, Ticket.com,
+        # UDN) -- audit 2026-08-23. A/B verified: ticket links, buttons, body
+        # text and console error count are identical with these blocked.
+        # Dcard AdKit uploads a device fingerprint (?fingerprint=...) on KHAM+UDN
+        '*pixel.dcard.tw/*',
+        '*assets.dcard.tw/*',
+        '*.taboola.com/*',
+        '*.popin.cc/*',
+        '*rixbeedesk.com/*',
+        '*analytics.tiktok.com/*',
+        '*tiktokw.us/*',
+        '*ib.adnxs.com/*',
+        '*tag.flvcdn.net/*',  # Meta CAPI Gateway loader
+
+        # AviviD / Likr (Ticket.com): behavior tracking + push marketing
+        '*.likr.tw/*',
+        '*.likr.com.tw/*',
+        '*advividnetwork.com/*',
+        '*t.ssp.hinet.net/*',
+
+        # Microsoft UET + Comscore (UDN)
+        '*bat.bing.com/*',
+        '*sb.scorecardresearch.com/*',
+
+        # LINE Tag (KHAM / Ticket.com / UDN). Does not affect LINE login,
+        # which goes through access.line.me.
+        '*d.line-scdn.net/*',
+        '*tr.line.me/*',
+
+        # UDN customer-service chatbot (same policy as botbonnie / imbee)
+        '*ccbot-front-ticket.a-p-i.io/*',
+        '*ccbot-testfront.udn-device-dept.net/*',
     ]
 
-    # Block Clarity for non-TicketPlus platforms only
-    # TicketPlus server-side detection requires real Clarity beacons; blocking causes honeypot session data
+    # Block session-recording trackers for non-TicketPlus platforms only.
+    # These tools (Clarity, Hotjar) record mouse trails / clicks / scroll heatmaps,
+    # which can fingerprint automated cursor behavior. TicketPlus is excluded because
+    # its server-side detection requires real Clarity beacons (blocking yields honeypot data).
+    # KKTIX loads both Clarity and Hotjar (see anti-detection-audit T8).
     if not is_ticketplus:
         NETWORK_BLOCKED_URLS.append('*.clarity.ms/*')
+        NETWORK_BLOCKED_URLS.append('*.hotjar.com/*')
+        NETWORK_BLOCKED_URLS.append('*.hotjar.io/*')
 
     if config_dict["advanced"]["hide_some_image"]:
         NETWORK_BLOCKED_URLS.append('*.woff')
@@ -438,6 +520,7 @@ async def nodrver_block_urls(tab, config_dict):
         NETWORK_BLOCKED_URLS.append('*ticketimg2.azureedge.net/image/ActivityImage/*')
         NETWORK_BLOCKED_URLS.append('*static.tixcraft.com/images/activity/*')
         NETWORK_BLOCKED_URLS.append('*static.ticketmaster.sg/images/activity/*')
+        NETWORK_BLOCKED_URLS.append('*static.ticketmaster.ph/images/activity/*')
         NETWORK_BLOCKED_URLS.append('*static.ticketmaster.com/images/activity/*')
         NETWORK_BLOCKED_URLS.append('*ticketimg2.azureedge.net/image/ActivityImage/ActivityImage_*')
         NETWORK_BLOCKED_URLS.append('*.azureedge.net/QWARE_TICKET//images/*')
@@ -584,10 +667,26 @@ async def check_refresh_datetime_gate(tab, config_dict, state):
 
     return True
 
-async def reload_config(config_dict, last_mtime):
-    app_root = util.get_app_root()
-    config_filepath = os.path.join(app_root, CONST_MAXBOT_CONFIG_FILE)
+CONST_HEARTBEAT_INTERVAL_SEC = 5
 
+
+async def heartbeat_writer(filepath, loop_state):
+    # Runs as its own task beside the main loop, so a main loop stuck on a
+    # CDP call no longer looks like a dead process (#431). The file carries
+    # two signals: mtime = process alive, content = last main-loop tick.
+    # settings.get_instance_status reads both.
+    while True:
+        try:
+            with open(filepath, "w") as heartbeat_file:
+                heartbeat_file.write(str(int(loop_state["last_tick"])))
+        except Exception:
+            pass
+        await asyncio.sleep(CONST_HEARTBEAT_INTERVAL_SEC)
+
+
+async def reload_config(config_dict, last_mtime, config_filepath):
+    # Watch the config file this instance was actually launched with
+    # (passing --input must not be overridden by edits to settings.json).
     if not os.path.exists(config_filepath):
         return config_dict, last_mtime
 
@@ -613,9 +712,9 @@ async def reload_config(config_dict, last_mtime):
                         config_dict["advanced"] = {}
                     adv_fields = [
                         "play_sound", "disable_adjacent_seat", "hide_some_image",
-                        "auto_guess_options", "user_guess_string", "auto_reload_page_interval", "verbose",
+                        "auto_guess_options", "user_guess_string", "auto_reload_page_interval",
+                        "auto_reload_page_interval_range", "auto_reload_page_interval_max", "verbose",
                         "tixcraft_soft_block_delay",
-                        "auto_reload_overheat_count", "auto_reload_overheat_cd",
                         "idle_keyword", "resume_keyword", "idle_keyword_second", "resume_keyword_second",
                         "discord_webhook_url", "telegram_bot_token", "telegram_chat_id",
                         "discount_code",
@@ -627,7 +726,7 @@ async def reload_config(config_dict, last_mtime):
                         if field in new_config["advanced"]:
                             config_dict["advanced"][field] = new_config["advanced"][field]
 
-                print("Configuration reloaded from settings.json")
+                print("Configuration reloaded from " + os.path.basename(config_filepath))
                 return config_dict, current_mtime
     except Exception as e:
         print(f"[WARNING] Failed to reload config: {e}")
@@ -635,16 +734,40 @@ async def reload_config(config_dict, last_mtime):
     return config_dict, last_mtime
 
 async def main(args):
+    # Derive instance id for multi-instance isolation:
+    # --instance > --input filename stem > "default".
+    # A config named settings.json always maps to "default" (legacy single-run).
+    instance_id = ""
+    if args and getattr(args, "instance", None):
+        instance_id = args.instance
+    elif args and getattr(args, "input", None):
+        instance_id = os.path.splitext(os.path.basename(args.input))[0]
+        if instance_id == "settings":
+            instance_id = ""
+    if instance_id:
+        if util.set_instance_id(instance_id):
+            print(f"[INSTANCE] Running as instance: {util.get_instance_id()}")
+        else:
+            print(f"[INSTANCE] Invalid instance id '{instance_id}' (allowed: [A-Za-z0-9_-], max 32 chars), fallback to default")
+
     config_dict = get_config_dict(args)
 
-    # Global timestamp: override builtins.print to prepend [HH:MM:SS]
-    if config_dict and config_dict.get("advanced", {}).get("show_timestamp", False):
-        import builtins
-        _original_print = builtins.print
-        def _timestamped_print(*args_p, **kwargs_p):
-            timestamp = datetime.now().strftime("[%H:%M:%S]")
-            _original_print(timestamp, *args_p, **kwargs_p)
-        builtins.print = _timestamped_print
+    # Global log prefix: override builtins.print to prepend an optional
+    # [HH:MM:SS] timestamp and an always-on [instance] tag. Multi-instance runs
+    # share one inherited stdout (-> one .temp/logs.txt), so the instance tag is
+    # what makes each line attributable. Single chokepoint: every print() and
+    # DebugLogger.log() flows through here.
+    _show_timestamp = bool(config_dict and config_dict.get("advanced", {}).get("show_timestamp", False))
+    _instance_tag = f"[{util.get_instance_id()}]"
+    import builtins
+    _original_print = builtins.print
+    def _prefixed_print(*args_p, **kwargs_p):
+        prefix_parts = []
+        if _show_timestamp:
+            prefix_parts.append(datetime.now().strftime("[%H:%M:%S]"))
+        prefix_parts.append(_instance_tag)
+        _original_print(*prefix_parts, *args_p, **kwargs_p)
+    builtins.print = _prefixed_print
 
     driver = None
     tab = None
@@ -667,16 +790,25 @@ async def main(args):
                 print(f"[MCP DEBUG] Browser started on actual port: {actual_port}")
                 print(f"[MCP DEBUG] Update .mcp.json with: --browserUrl http://127.0.0.1:{actual_port}")
                 # Write port to file for /mcpstart command auto-update
+                # Non-default instances write into instances/<id>/ to avoid clobbering
                 try:
-                    port_file = os.path.join(os.path.dirname(__file__), '..', '.temp', 'mcp_port.txt')
-                    os.makedirs(os.path.dirname(port_file), exist_ok=True)
+                    if util.get_instance_id() == "default":
+                        port_file = os.path.join(os.path.dirname(__file__), '..', '.temp', 'mcp_port.txt')
+                        os.makedirs(os.path.dirname(port_file), exist_ok=True)
+                    else:
+                        port_file = util.get_instance_state_path('mcp_port.txt')
                     with open(port_file, 'w') as f:
                         f.write(str(actual_port))
-                    print(f"[MCP DEBUG] Port saved to .temp/mcp_port.txt")
+                    print(f"[MCP DEBUG] Port saved to {port_file}")
                 except Exception as e:
                     print(f"[MCP DEBUG] Warning: Could not save port to file: {e}")
             initial_tab = driver.main_tab
             if initial_tab:
+                if config_dict["advanced"]["headless"]:
+                    if not await nodriver_fix_headless_client_hints(driver, initial_tab, config_dict):
+                        util.create_debug_logger(config_dict).log(
+                            "[HEADLESS] Warning: native Client Hints not restored; "
+                            "navigator.userAgentData may be empty (detectable)")
                 await nodrver_block_urls(initial_tab, config_dict)
             tab = await nodriver_goto_homepage(driver, config_dict)
             if tab is None:
@@ -716,6 +848,14 @@ async def main(args):
         debug.log(f"[OCR INIT] Failed to initialize OCR: {exc}")
 
     maxbot_last_reset_time = time.time()
+    # Phase 3: liveness heartbeat in instances/<id>/heartbeat.txt (default
+    # instance writes to the app root). The main loop only stamps its tick;
+    # heartbeat_writer does the file I/O on its own schedule.
+    heartbeat_filename = settings.CONST_HEARTBEAT_FILE
+    loop_state = {"last_tick": time.time()}
+    heartbeat_task = asyncio.create_task(heartbeat_writer(
+        util.get_instance_state_path(heartbeat_filename), loop_state))
+    last_empty_url_log = 0.0  # [URL DIAG] Step 0: throttle empty-url diagnostics
     is_quit_bot = False
     refresh_datetime_state = {
         "target_str": "",
@@ -724,9 +864,11 @@ async def main(args):
     }
     ticketplus_purchase_done = False  # Guard: stop polling after purchase completed
 
-    # Initialize config mtime
+    # Initialize config mtime (hot-reload watches the file actually loaded)
     app_root = util.get_app_root()
     config_filepath = os.path.join(app_root, CONST_MAXBOT_CONFIG_FILE)
+    if args and getattr(args, "input", None):
+        config_filepath = args.input
     config_mtime = 0
     if os.path.exists(config_filepath):
         config_mtime = os.path.getmtime(config_filepath)
@@ -734,36 +876,66 @@ async def main(args):
     while True:
         await asyncio.sleep(0.05)
 
-        config_dict, config_mtime = await reload_config(config_dict, config_mtime)
+        config_dict, config_mtime = await reload_config(config_dict, config_mtime, config_filepath)
+
+        # Phase 3: mark main-loop progress for the dashboard's busy check.
+        loop_state["last_tick"] = time.time()
 
         # pass if driver not loaded.
         if driver is None:
             print("nodriver not accessible!")
             break
 
+        # Stop request: per-instance stop flag -> reuse the clean shutdown
+        # path below (driver.stop + break). Checked before the CDP round-trip
+        # so a stop is caught as early as possible.
+        if not is_quit_bot and await check_and_handle_quit(config_dict):
+            is_quit_bot = True
+
         if not is_quit_bot:
-            url, is_quit_bot = await nodriver_current_url(tab)
+            url, is_quit_bot = await nodriver_current_url(tab, config_dict)
             #print("url:", url)
 
         if is_quit_bot:
+            # Stop the writer first, or it recreates the heartbeat file removed below.
+            heartbeat_task.cancel()
             try:
                 await driver.stop()
                 driver = None
             except Exception as e:
                 pass
+            # Remove this instance's stop + heartbeat files so the dashboard
+            # shows offline on the next poll (no 30s heartbeat timeout wait).
+            util.force_remove_file(util.get_instance_state_path(CONST_MAXBOT_INT28_QUIT_FILE))
+            util.force_remove_file(util.get_instance_state_path(heartbeat_filename))
             break
 
         if url is None:
             continue
         else:
             if len(url) == 0:
+                # [URL DIAG] Step 0: empty url makes the loop skip all dispatch
+                # silently (this is the suspected on-sale-reload freeze point).
+                # Throttle so a sustained empty-url stretch logs ~every 2s.
+                now_mono = time.time()
+                if now_mono - last_empty_url_log >= 2.0:
+                    last_empty_url_log = now_mono
+                    target_url_now = getattr(getattr(tab, 'target', None), 'url', None)
+                    util.create_debug_logger(config_dict).log(
+                        f"[URL DIAG] empty url, skipping dispatch; "
+                        f"target.url={target_url_now!r}; "
+                        f"silent_ws_errors={get_url_error_count()}; "
+                        f"js_timeouts={get_url_js_timeout_count()}"
+                    )
                 continue
 
         is_maxbot_paused = await check_and_handle_pause(config_dict)
 
         # Detect pause state change and show message immediately
+        # Label with instance id so mixed multi-instance logs stay readable
         if is_maxbot_paused and not last_paused_state:
-            print("BOT Paused.")
+            instance_suffix = "" if util.get_instance_id() == "default" else f" [{util.get_instance_id()}]"
+            print("BOT Paused." + instance_suffix)
         last_paused_state = is_maxbot_paused
 
         if len(url) > 0 :
@@ -788,8 +960,17 @@ async def main(args):
 
         # Cloudflare challenge detection (only on URL change to avoid performance hit)
         # After 3 consecutive failures on same URL, stop retrying to avoid infinite loop
-        # Skip Cityline Login page: Turnstile there is part of the login form, not a block
-        if 'cityline.com/Login.html' in url:
+        # Skip the Cityline and KKTIX login pages: the Turnstile there is part of
+        # the login form, not a page-wide block (covers cityline.com, the venue
+        # cityline.com.hk pages, and kktix.com / kktix.cc sign-in).
+        #
+        # Handling it from here would fight the platform module, which is about
+        # to drive the same form: the generic handler clicks the checkbox on its
+        # own schedule and can consume the widget between the sign-in code
+        # filling the credentials and submitting them. Ownership of a login-form
+        # Turnstile therefore belongs to nodriver_kktix_signin and to
+        # nodriver_cityline_login, which solve it as part of their own sequence.
+        if is_cityline_login_page(url) or is_kktix_login_page(url):
             cloudflare_checked = True
         if not cloudflare_checked and cloudflare_fail_count < 3:
             is_cloudflare = await detect_cloudflare_challenge(tab, show_debug=config_dict.get("advanced", {}).get("verbose", False))
@@ -848,10 +1029,19 @@ async def main(args):
         if 'tickets.udnfunlife.com' in url:
             kham_family = True
 
+        # 中職售票 (中信兄弟 / 味全龍 / 富邦悍將, plus 中信特攻 / 富邦勇士 basketball): the RWD build of the same UTK system
+        if is_utk_rwd_url(url):
+            kham_family = True
+
         if kham_family:
             tab = await nodriver_kham_main(tab, url, config_dict, ocr)
 
         # https://ticketplus.com.tw/*
+        # Stop after a purchase until the user opens an activity page again (#422).
+        if ticketplus_purchase_done and 'ticketplus.com' in url and is_ticketplus_event_page(url):
+            print("[TICKETPLUS] Activity page opened after purchase, resuming")
+            ticketplus_purchase_done = False
+
         if 'ticketplus.com' in url and not ticketplus_purchase_done:
             tp_status = await nodriver_ticketplus_main(tab, url, config_dict, ocr, Captcha_Browser)
 
@@ -908,12 +1098,60 @@ async def main(args):
         if url[:len(facebook_login_url)]==facebook_login_url:
             await nodriver_facebook_main(tab, config_dict)
 
+def run_ocr_self_test():
+    """Load both OCR models and read one rendered image; 0 means OCR works.
+
+    Run by build_scripts/build_local.py against the frozen binary: the ddddocr
+    import is wrapped in try/except, so a bundle with a broken onnxruntime or
+    cv2 still passes --help. Uses print because the build script reads it.
+    """
+    try:
+        import ddddocr
+        from io import BytesIO
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception as exc:
+        print(f"OCR self-test FAILED: import error: {exc}")
+        return 1
+
+    # Captcha-sized glyphs: PIL's tiny default bitmap font is too small for
+    # the universal model to read reliably.
+    image = Image.new("RGB", (120, 40), color="white")
+    ImageDraw.Draw(image).text((8, 4), "A1B2", fill="black",
+                               font=ImageFont.load_default(size=28))
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+
+    models = [("universal", create_universal_ocr(settings.get_default_config()))]
+    try:
+        models.append(("builtin", ddddocr.DdddOcr(show_ad=False)))
+    except Exception as exc:
+        print(f"OCR self-test FAILED: builtin model did not load: {exc}")
+        return 1
+
+    for name, ocr in models:
+        if ocr is None:
+            print(f"OCR self-test FAILED: {name} model did not load")
+            return 1
+        result = ocr.classification(buffer.getvalue())
+        print(f"OCR self-test {name}: {result!r}")
+        if not isinstance(result, str) or not result.strip():
+            print(f"OCR self-test FAILED: {name} model returned no text")
+            return 1
+
+    print("OCR self-test passed")
+    return 0
+
+
 def cli():
     parser = argparse.ArgumentParser(
             description="MaxBot Aggument Parser")
 
     parser.add_argument("--input",
         help="config file path",
+        type=str)
+
+    parser.add_argument("--instance",
+        help="instance name for multi-instance isolation (default: derived from --input filename)",
         type=str)
 
     parser.add_argument("--homepage",
@@ -972,7 +1210,14 @@ def cli():
         type=int,
         metavar="PORT")
 
+    # Build check only (see run_ocr_self_test), so it stays out of --help.
+    parser.add_argument("--self-test",
+        action="store_true",
+        help=argparse.SUPPRESS)
+
     args = parser.parse_args()
+    if args.self_test:
+        sys.exit(run_ocr_self_test())
     asyncio.run(main(args))
 
 if __name__ == "__main__":
